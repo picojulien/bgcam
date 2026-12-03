@@ -148,11 +148,16 @@ Déclarés dans `[backgrounds]` de la configuration :
 
 ```
 vaisseau/
-  etoiles.webm             état (boucle), le premier par ordre alphabétique
+  etoiles.png              état fixe (image), le premier par ordre alphabétique
   nebuleuse.webm           état (boucle)
   etoiles-nebuleuse.webm   transition etoiles -> nebuleuse (jouée une fois)
   nebuleuse-etoiles.webm   transition retour
 ```
+
+Un état peut être un clip (joué en boucle) ou une image fixe (PNG, JPEG,
+WebP), décodée une fois : sans perte, sans raccord de boucle et sans
+décodage vidéo tant que rien ne bouge. À nom égal, l'image l'emporte sur la
+vidéo. Les transitions restent des clips.
 
 Le geste associé à une scène l'affiche dans son premier état ; refait quand
 la scène est affichée, il passe à l'état suivant par la transition (ignoré

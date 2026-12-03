@@ -50,7 +50,7 @@ let load_loop path w h =
    de la vidéo. Un domaine lit les trames ; la boucle principale prend la
    plus récente. ffmpeg ne tourne que tant que le fond est affiché. *)
 type video = {
-  pid : int;
+  pid : int; (* 0 : image fixe, pas de processus *)
   vm : Mutex.t;
   mutable front : Img.t; (* dernière trame complète *)
   primed : bool Atomic.t; (* [front] contient une trame *)
@@ -111,7 +111,42 @@ let start_video ?(loop = true) ?init path w h =
   v
 
 (* SIGKILL : ffmpeg ne tente pas de finir d'écrire dans un tuyau fermé. *)
-let stop_video v = try Unix.kill v.pid Sys.sigkill with Unix.Unix_error _ -> ()
+let stop_video v =
+  if v.pid > 0 then try Unix.kill v.pid Sys.sigkill with Unix.Unix_error _ -> ()
+
+let image_exts = [ ".png"; ".jpg"; ".jpeg"; ".webp" ]
+
+let is_image path = List.mem (String.lowercase_ascii (Filename.extension path)) image_exts
+
+(* Image fixe décodée une fois par ffmpeg (PNG sans perte), à la taille du
+   fond, présentée comme une vidéo toujours prête. *)
+let load_still path w h =
+  let rd, wr = Unix.pipe ~cloexec:true () in
+  let filter =
+    Printf.sprintf "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d" w h w h
+  in
+  let pid =
+    try
+      Unix.create_process "ffmpeg"
+        [| "ffmpeg"; "-hide_banner"; "-loglevel"; "error"; "-nostdin"; "-i"; path; "-vf";
+           filter; "-frames:v"; "1"; "-pix_fmt"; "rgb24"; "-f"; "rawvideo"; "pipe:1" |]
+        Unix.stdin wr Unix.stderr
+    with Unix.Unix_error _ -> failwith "ffmpeg introuvable (nécessaire pour les images)"
+  in
+  Unix.close wr;
+  let img = Img.create w h in
+  let size = w * h * 3 in
+  let rec fill off =
+    off = size
+    ||
+    let n = Unix.read_bigarray rd img.d off (size - off) in
+    n > 0 && fill (off + n)
+  in
+  let ok = fill 0 in
+  Unix.close rd;
+  ignore (Unix.waitpid [] pid);
+  if not ok then failwith (path ^ " : image illisible");
+  { pid = 0; vm = Mutex.create (); front = img; primed = Atomic.make true; ended = Atomic.make false }
 
 (* Copie de la trame courante. *)
 let snapshot v = Mutex.protect v.vm (fun () -> Img.copy v.front)
@@ -122,6 +157,7 @@ let snapshot v = Mutex.protect v.vm (fun () -> Img.copy v.front)
    à l'état suivant, par sa transition si elle existe. *)
 type scene = {
   clips : (string * string) list; (* nom -> chemin *)
+  stills : (string * video) list; (* clips qui sont des images fixes, déjà décodées *)
   states : string array;
   mutable state : int;
   mutable target : int option; (* transition en cours vers cet état *)
@@ -149,16 +185,30 @@ let load_scene dir w h =
   let clips =
     Sys.readdir dir |> Array.to_list
     |> List.filter (fun f ->
-           List.mem (String.lowercase_ascii (Filename.extension f)) video_exts)
+           let e = String.lowercase_ascii (Filename.extension f) in
+           List.mem e video_exts || List.mem e image_exts)
     |> List.sort compare
     |> List.map (fun f -> (Filename.remove_extension f, Filename.concat dir f))
+  in
+  (* Une image et une vidéo de même nom : l'image l'emporte. *)
+  let clips =
+    List.filter
+      (fun (n, p) ->
+        is_image p || not (List.exists (fun (n', p') -> n' = n && is_image p') clips))
+      clips
+  in
+  let stills =
+    List.filter_map
+      (fun (n, p) -> if is_image p then Some (n, load_still p w h) else None)
+      clips
   in
   let states =
     List.filter_map (fun (n, _) -> if String.contains n '-' then None else Some n) clips
   in
-  if states = [] then failwith (dir ^ " : aucun clip d'état (nom sans tiret)");
+  if states = [] then failwith (dir ^ " : aucun état (clip ou image sans tiret dans le nom)");
   {
     clips;
+    stills;
     states = Array.of_list states;
     state = 0;
     target = None;
@@ -170,7 +220,11 @@ let load_scene dir w h =
 
 let scene_play sc ?(loop = true) ?init ?(fade = false) clip w h =
   Option.iter stop_video sc.player;
-  sc.player <- Some (start_video ~loop ?init (List.assoc clip sc.clips) w h);
+  sc.player <-
+    Some
+      (match List.assoc_opt clip sc.stills with
+      | Some still -> still
+      | None -> start_video ~loop ?init (List.assoc clip sc.clips) w h);
   sc.fade_from <- (if fade then init else None);
   sc.fade_t0 <- now ()
 
