@@ -59,9 +59,10 @@ type video = {
 
 let video_exts = [ ".webm"; ".mp4"; ".mkv"; ".mov"; ".gif"; ".avi" ]
 
-(* [loop] : relit le fichier sans fin. [init] : image affichée tant que la
-   première trame n'est pas décodée. *)
-let start_video ?(loop = true) ?init path w h =
+(* [loop] : relit le fichier sans fin. [ss], [dur] : ne joue que ce segment
+   (secondes ; pas de boucle conseillée). [init] : image affichée tant que
+   la première trame n'est pas décodée. *)
+let start_video ?(loop = true) ?(ss = 0.) ?dur ?init path w h =
   let rd, wr = Unix.pipe ~cloexec:true () in
   let filter =
     Printf.sprintf "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d" w h w h
@@ -70,6 +71,8 @@ let start_video ?(loop = true) ?init path w h =
     Array.of_list
       ([ "ffmpeg"; "-hide_banner"; "-loglevel"; "error"; "-nostdin"; "-re" ]
       @ (if loop then [ "-stream_loop"; "-1" ] else [])
+      @ (if ss > 0. then [ "-ss"; Printf.sprintf "%.3f" ss ] else [])
+      @ (match dur with Some d -> [ "-t"; Printf.sprintf "%.3f" d ] | None -> [])
       @ [ "-i"; path; "-vf"; filter; "-pix_fmt"; "rgb24"; "-f"; "rawvideo"; "pipe:1" ])
   in
   let pid =
@@ -151,16 +154,24 @@ let load_still path w h =
 (* Copie de la trame courante. *)
 let snapshot v = Mutex.protect v.vm (fun () -> Img.copy v.front)
 
-(* Scène : un dossier de clips. Les clips sans tiret sont des états, joués
-   en boucle (ordre alphabétique, le premier au départ) ; un clip "a-b"
-   est la transition de l'état a vers l'état b. Redemander la scène passe
-   à l'état suivant, par sa transition si elle existe. *)
+(* Scène : un dossier décrit par scene.json (voir Scene_conf). Les états
+   sont joués en boucle (image fixe ou clip), dans l'ordre du fichier ; une
+   transition est une suite d'étapes jouées une fois, puis on arrive à
+   l'état suivant. Redemander la scène passe à l'état suivant.
+
+   Sans scene.json : les clips sans tiret sont des états (ordre
+   alphabétique) et "a-b" est la transition de a vers b. *)
+type step = { path : string; start : float; stop : float option }
+
 type scene = {
-  clips : (string * string) list; (* nom -> chemin *)
-  stills : (string * video) list; (* clips qui sont des images fixes, déjà décodées *)
-  states : string array;
+  stills : (string * video) list; (* images fixes déjà décodées, par chemin *)
+  states : (string * string) array; (* nom, chemin *)
+  trans : (string * string * step list) list; (* de, vers, étapes *)
+  first : int; (* état de départ *)
   mutable state : int;
   mutable target : int option; (* transition en cours vers cet état *)
+  mutable queue : step list; (* étapes restantes de la transition *)
+  mutable step_end : float; (* fin de l'étape image en cours *)
   mutable player : video option;
   mutable fade_from : Img.t option; (* fondu depuis cette image… *)
   mutable fade_t0 : float; (* …commencé à cet instant *)
@@ -169,6 +180,48 @@ type scene = {
 }
 
 let fade_time = 0.6
+
+(* Description par défaut, d'après les noms de fichiers du dossier. *)
+let conf_of_names dir =
+  let files =
+    Sys.readdir dir |> Array.to_list
+    |> List.filter (fun f ->
+           let e = String.lowercase_ascii (Filename.extension f) in
+           List.mem e video_exts || List.mem e image_exts)
+    |> List.sort compare
+  in
+  (* Une image et une vidéo de même nom : l'image l'emporte. *)
+  let files =
+    List.filter
+      (fun f ->
+        is_image f
+        || not
+             (List.exists
+                (fun g -> is_image g && Filename.remove_extension g = Filename.remove_extension f)
+                files))
+      files
+  in
+  let named = List.map (fun f -> (Filename.remove_extension f, f)) files in
+  let states =
+    List.filter_map
+      (fun (n, f) -> if String.contains n '-' then None else Some { Scene_conf.State.name = n; file = f })
+      named
+  in
+  let transitions =
+    List.filter_map
+      (fun (n, f) ->
+        match String.index_opt n '-' with
+        | None -> None
+        | Some i ->
+            Some
+              {
+                Scene_conf.Transition.from = String.sub n 0 i;
+                to_ = String.sub n (i + 1) (String.length n - i - 1);
+                steps = [ { Scene_conf.Step.file = f; start = 0.; stop = None } ];
+              })
+      named
+  in
+  { Scene_conf.start = None; states; transitions }
 
 let load_scene dir w h =
   let keep =
@@ -182,85 +235,122 @@ let load_scene dir w h =
       done;
       Some k
   in
-  let clips =
-    Sys.readdir dir |> Array.to_list
-    |> List.filter (fun f ->
-           let e = String.lowercase_ascii (Filename.extension f) in
-           List.mem e video_exts || List.mem e image_exts)
-    |> List.sort compare
-    |> List.map (fun f -> (Filename.remove_extension f, Filename.concat dir f))
+  let conf_path = Filename.concat dir "scene.json" in
+  let conf = if Sys.file_exists conf_path then Scene_conf.load conf_path else conf_of_names dir in
+  let at f = Filename.concat dir f in
+  if conf.states = [] then failwith (dir ^ " : aucun état");
+  let states = Array.of_list (List.map (fun (s : Scene_conf.State.t) -> (s.name, at s.file)) conf.states) in
+  let index name =
+    let rec go i =
+      if i >= Array.length states then failwith (dir ^ " : état inconnu : " ^ name)
+      else if fst states.(i) = name then i
+      else go (i + 1)
+    in
+    go 0
   in
-  (* Une image et une vidéo de même nom : l'image l'emporte. *)
-  let clips =
-    List.filter
-      (fun (n, p) ->
-        is_image p || not (List.exists (fun (n', p') -> n' = n && is_image p') clips))
-      clips
+  let trans =
+    List.map
+      (fun (t : Scene_conf.Transition.t) ->
+        ignore (index t.from, index t.to_);
+        ( t.from,
+          t.to_,
+          List.map
+            (fun (s : Scene_conf.Step.t) -> { path = at s.file; start = s.start; stop = s.stop })
+            t.steps ))
+      conf.transitions
   in
-  let stills =
-    List.filter_map
-      (fun (n, p) -> if is_image p then Some (n, load_still p w h) else None)
-      clips
+  let images =
+    List.sort_uniq compare
+      (List.filter is_image
+         (List.map snd (Array.to_list states)
+         @ List.concat_map (fun (_, _, steps) -> List.map (fun s -> s.path) steps) trans))
   in
-  let states =
-    List.filter_map (fun (n, _) -> if String.contains n '-' then None else Some n) clips
-  in
-  if states = [] then failwith (dir ^ " : aucun état (clip ou image sans tiret dans le nom)");
   {
-    clips;
-    stills;
-    states = Array.of_list states;
+    stills = List.map (fun p -> (p, load_still p w h)) images;
+    states;
+    trans;
+    first = (match conf.start with Some n -> index n | None -> 0);
     state = 0;
     target = None;
+    queue = [];
+    step_end = 0.;
     player = None;
     fade_from = None;
     fade_t0 = 0.;
     keep;
   }
 
-let scene_play sc ?(loop = true) ?init ?(fade = false) clip w h =
-  Option.iter stop_video sc.player;
-  sc.player <-
-    Some
-      (match List.assoc_opt clip sc.stills with
-      | Some still -> still
-      | None -> start_video ~loop ?init (List.assoc clip sc.clips) w h);
+let begin_play sc ?init ~fade player =
+  sc.player <- Some player;
   sc.fade_from <- (if fade then init else None);
   sc.fade_t0 <- now ()
+
+(* Joue en boucle l'état courant. *)
+let scene_play_state sc ?init ?(fade = false) w h =
+  Option.iter stop_video sc.player;
+  let path = snd sc.states.(sc.state) in
+  begin_play sc ?init ~fade
+    (match List.assoc_opt path sc.stills with
+    | Some v -> v
+    | None -> start_video ?init path w h)
+
+(* Joue une étape de transition, une seule fois. *)
+let scene_play_step sc ?init ?(fade = false) st w h =
+  Option.iter stop_video sc.player;
+  let dur = Option.map (fun e -> e -. st.start) st.stop in
+  begin_play sc ?init ~fade
+    (match List.assoc_opt st.path sc.stills with
+    | Some v ->
+        sc.step_end <- now () +. Option.value dur ~default:1.;
+        v
+    | None -> start_video ~loop:false ~ss:st.start ?dur ?init st.path w h)
 
 let scene_stop sc =
   Option.iter stop_video sc.player;
   sc.player <- None;
-  sc.target <- None
+  sc.target <- None;
+  sc.queue <- []
 
 let scene_enter sc w h =
-  sc.state <- 0;
+  sc.state <- sc.first;
   sc.target <- None;
-  scene_play sc sc.states.(0) w h
+  sc.queue <- [];
+  scene_play_state sc w h
 
 (* Passe à l'état suivant ; sans effet pendant une transition. *)
 let scene_advance sc w h =
   if sc.target = None then begin
     let next = (sc.state + 1) mod Array.length sc.states in
     let init = Option.map snapshot sc.player in
-    let jump = sc.states.(sc.state) ^ "-" ^ sc.states.(next) in
-    log "scène : %s -> %s" sc.states.(sc.state) sc.states.(next);
-    if List.mem_assoc jump sc.clips then (
-      sc.target <- Some next;
-      scene_play sc ~loop:false ?init ~fade:true jump w h)
-    else (
-      sc.state <- next;
-      scene_play sc ?init ~fade:true sc.states.(next) w h)
+    let a = fst sc.states.(sc.state) and b = fst sc.states.(next) in
+    log "scène : %s -> %s" a b;
+    match List.find_opt (fun (f, t, _) -> f = a && t = b) sc.trans with
+    | Some (_, _, st :: rest) ->
+        sc.target <- Some next;
+        sc.queue <- rest;
+        scene_play_step sc ?init ~fade:true st w h
+    | _ ->
+        sc.state <- next;
+        scene_play_state sc ?init ~fade:true w h
   end
 
-(* À chaque trame : une transition terminée laisse place à la boucle de
-   l'état atteint, en reprenant sa dernière image. *)
+(* À chaque trame : une étape terminée laisse place à la suivante, la
+   dernière à la boucle de l'état atteint, en reprenant la dernière image. *)
 let scene_tick sc w h =
   match (sc.target, sc.player) with
-  | Some next, Some v when Atomic.get v.ended ->
-      sc.state <- next;
-      sc.target <- None;
-      scene_play sc ~init:(snapshot v) sc.states.(next) w h
+  | Some next, Some v ->
+      let over = if v.pid = 0 then now () >= sc.step_end else Atomic.get v.ended in
+      if over then begin
+        let init = snapshot v in
+        match sc.queue with
+        | st :: rest ->
+            sc.queue <- rest;
+            scene_play_step sc ~init st w h
+        | [] ->
+            sc.state <- next;
+            sc.target <- None;
+            scene_play_state sc ~init w h
+      end
   | _ -> ()
 
 type source = Loop of loop | Video of string * video option ref | Scene of scene

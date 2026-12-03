@@ -1,7 +1,13 @@
 (executable
  (name main)
  (public_name bgcam)
- (libraries unix)
+ (libraries unix yojson)
+ (preprocess
+  (per_module
+   ((pps ppx_deriving_yojson)
+    scene_conf)))
+ (flags
+  (:standard -w -64))
  (ocamlopt_flags
   (:standard -O3 -unsafe -inline 200))
  (foreign_stubs

@@ -40,8 +40,12 @@ sudo apt install opam
 opam init                      # une fois
 opam switch create bgcam 5.3.0
 eval $(opam env --switch=bgcam)
-opam install dune
+opam install dune yojson ppx_deriving_yojson
 ```
+
+Dans une copie du dépôt, un switch local suffit :
+`opam switch create . 5.3.0 --deps-only` (installe aussi `yojson` et
+`ppx_deriving_yojson`, lus dans `bgcam.opam`).
 
 Si la distribution fournit déjà OCaml ≥ 5.2 et dune, ils conviennent.
 
@@ -144,20 +148,51 @@ Déclarés dans `[backgrounds]` de la configuration :
 
 - image JPEG ou WebP, WebP animé ;
 - vidéo (WebM, MP4, MKV, MOV, GIF), lue en boucle par ffmpeg ;
-- **scène** : un dossier de clips formant une petite machine à états :
+- **scène** : un dossier décrit par un fichier `scene.json`, une petite
+  machine à états :
 
 ```
 vaisseau/
-  etoiles.png              état fixe (image), le premier par ordre alphabétique
-  nebuleuse.webm           état (boucle)
-  etoiles-nebuleuse.webm   transition etoiles -> nebuleuse (jouée une fois)
-  nebuleuse-etoiles.webm   transition retour
+  scene.json
+  etoiles.png              état (image fixe)
+  nebuleuse.webm           état (clip joué en boucle)
+  etoiles-nebuleuse.webm   clip de la transition etoiles -> nebuleuse
+  nebuleuse-etoiles.webm   clip de la transition retour
+  masque.jpg               facultatif, voir plus bas
 ```
 
-Un état peut être un clip (joué en boucle) ou une image fixe (PNG, JPEG,
-WebP), décodée une fois : sans perte, sans raccord de boucle et sans
-décodage vidéo tant que rien ne bouge. À nom égal, l'image l'emporte sur la
-vidéo. Les transitions restent des clips.
+```json
+{
+  "start": "etoiles",
+  "states": [
+    { "name": "etoiles", "file": "etoiles.png" },
+    { "name": "nebuleuse", "file": "nebuleuse.webm" }
+  ],
+  "transitions": [
+    { "from": "etoiles", "to": "nebuleuse",
+      "steps": [
+        { "file": "etoiles-nebuleuse.webm", "start": 5.0, "stop": 6.0 },
+        { "file": "flash.png", "stop": 0.4 },
+        { "file": "etoiles-nebuleuse.webm", "start": 9.0 }
+      ] }
+  ]
+}
+```
+
+Un **état** est une image fixe (PNG, JPEG, WebP, décodée une fois : sans
+perte, sans raccord de boucle, sans décodage vidéo tant que rien ne bouge)
+ou un clip joué en boucle. Les états se suivent dans l'ordre du fichier ;
+`start` (facultatif) désigne celui du départ.
+
+Une **transition** est une suite d'**étapes** jouées une fois, puis la
+scène arrive à l'état `to`, rejoué depuis son début. Une étape est un
+segment de film (`file`, `start` en secondes, 0 par défaut, `stop`, jusqu'à
+la fin par défaut) ou une image affichée `stop` - `start` secondes. Sans
+transition entre deux états, on passe de l'un à l'autre par un fondu.
+
+Sans `scene.json`, la scène est déduite des noms de fichiers : les clips
+sans tiret sont des états (ordre alphabétique) et `a-b` est la transition
+de `a` vers `b`. À nom égal, une image l'emporte sur une vidéo.
 
 Le geste associé à une scène l'affiche dans son premier état ; refait quand
 la scène est affichée, il passe à l'état suivant par la transition (ignoré
@@ -229,6 +264,7 @@ fond, sans toucher à la personne.
 ## Organisation du code
 
 - `src/main.ml` : fonds, scènes, déclenchement des gestes, boucle principale.
+- `src/scene_conf.ml` : format de `scene.json` (records décodés par `ppx_deriving_yojson`).
 - `src/img.ml` : images, flou, composition (parallélisée sur 4 domaines).
 - `src/seg.ml` : détourage (modèle selfie_segmenter, hystérésis contre le
   clignotement).

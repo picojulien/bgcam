@@ -10,4 +10,6 @@
   "Webcam virtuelle : détourage, flou ou fond animé, changement de fond par gestes")
  (depends
   (ocaml
-   (>= 5.2))))
+   (>= 5.2))
+  yojson
+  ppx_deriving_yojson))
