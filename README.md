@@ -79,6 +79,41 @@ echo 'options v4l2loopback devices=1 video_nr=10 card_label=bgcam exclusive_caps
 `exclusive_caps=1` est nécessaire pour que Chrome et Firefox la voient comme
 une caméra.
 
+### 5. Ne lire la webcam que si quelqu'un lit la sortie (facultatif)
+
+`bgcam-watch` surveille `/dev/video10` et signale à bgcam, par `SIGUSR1`
+(un lecteur est apparu) ou `SIGUSR2` (plus de lecteur depuis 5 s), s'il doit
+travailler. Au repos, bgcam libère la vraie webcam (son voyant s'éteint),
+arrête la segmentation, les gestes et les clips de fond, et garde la sortie
+ouverte pour que l'application voie toujours la caméra ; il rouvre la webcam
+dès qu'un lecteur arrive (environ une seconde). Avec `--ui`, la fenêtre reste
+ouverte et affiche « EN VEILLE » sur l'aperçu figé ; la fenêtre elle-même n'est
+pas un lecteur. Avec `--input`, bgcam ne s'endort jamais (pas de webcam).
+
+```bash
+bgcam-watch                    # lance-le à côté de bgcam
+bgcam-watch --delay 10         # attendre 10 s sans lecteur avant le repos
+bgcam-watch --once             # liste les lecteurs actuels et s'arrête
+```
+
+Un lecteur est un autre processus qui a le périphérique ouvert **et** mappé
+en mémoire, c'est-à-dire qui capture : un navigateur qui ne fait que lister
+les caméras ne compte pas (`--any-open` le compte). bgcam écrit son PID dans
+`$XDG_RUNTIME_DIR/bgcam.pid` (`--pidfile` pour un autre chemin) et
+`bgcam-watch` renvoie l'état toutes les 5 s, ce qui rattrape un signal perdu
+ou un bgcam relancé. `contrib/bgcam-watch.service` est un service
+utilisateur systemd. Sans `bgcam-watch`, bgcam travaille en permanence.
+
+### 6. Économiser le processeur quand l'image ne bouge pas (facultatif)
+
+`--skip-seg SEUIL` : si l'image a peu bougé depuis la dernière segmentation
+(écart moyen de vert, 0..255, sur la cellule la plus agitée d'une grille 16x9),
+bgcam réutilise le masque précédent (la composition utilise toujours l'image
+fraîche) et ne relance pas le détecteur de mains quand aucune main n'est vue.
+Une resegmentation est forcée chaque seconde. Avec une C920, le bruit du
+capteur donne environ 2 (objectif caché) : `--skip-seg 4` convient.
+`--debug-motion` journalise le mouvement mesuré et le nombre de sauts.
+
 ### 5. Configuration
 
 ```bash
@@ -264,6 +299,7 @@ fond, sans toucher à la personne.
 ## Organisation du code
 
 - `src/main.ml` : fonds, scènes, déclenchement des gestes, boucle principale.
+- `watch/bgcam_watch.ml` : surveillance des lecteurs de la webcam virtuelle (`bgcam-watch`).
 - `src/scene_conf.ml` : format de `scene.json` (records décodés par `ppx_deriving_yojson`).
 - `src/img.ml` : images, flou, composition (parallélisée sur 4 domaines).
 - `src/seg.ml` : détourage (modèle selfie_segmenter, hystérésis contre le

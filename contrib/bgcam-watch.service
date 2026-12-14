@@ -1,0 +1,19 @@
+# Service utilisateur : bgcam-watch libère la vraie webcam quand personne ne
+# lit la webcam virtuelle.
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/bgcam-watch.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now bgcam-watch
+#
+# Adapter ExecStart au binaire (ici le dépôt compilé dans ~/tools/bgcam).
+[Unit]
+Description=bgcam : repos de la webcam sans lecteur
+
+[Service]
+ExecStart=%h/tools/bgcam/_build/default/watch/bgcam_watch.exe
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

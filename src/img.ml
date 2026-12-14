@@ -189,6 +189,10 @@ type compositor = {
   w : int;
   h : int;
   mw : int;
+  mh : int;
+  cls : Bytes.t;
+      (* Par cellule du masque : 0 si les 4 cellules du bloc 2x2 qu'elle ouvre
+         valent 0, 1 si elles valent toutes 255, 2 sinon. *)
   mx : axis;
   my : axis;
   bw : int;
@@ -203,6 +207,8 @@ let compositor pool ~w ~h ~mw ~mh =
     w;
     h;
     mw;
+    mh;
+    cls = Bytes.make (mw * mh) '\002';
     mx = axis ~dst:w ~src:mw;
     my = axis ~dst:h ~src:mh;
     bw;
@@ -212,47 +218,85 @@ let compositor pool ~w ~h ~mw ~mh =
 
 type background = Full of t | Small of t
 
+(* Classe chaque cellule du masque : opaque, transparente ou mixte. Là où le
+   bloc 2x2 est uniforme, l'interpolation du masque est inutile. *)
+let classify k (mask : Ffi.bytes8) =
+  let mw = k.mw and mh = k.mh in
+  for j = 0 to mh - 1 do
+    let r0 = j * mw and r1 = min (j + 1) (mh - 1) * mw in
+    for i = 0 to mw - 1 do
+      let i1 = min (i + 1) (mw - 1) in
+      let a = get mask (r0 + i) and b = get mask (r0 + i1)
+      and c = get mask (r1 + i) and d = get mask (r1 + i1) in
+      let cl =
+        if a lor b lor c lor d = 0 then 0
+        else if a land b land c land d = 255 then 1
+        else 2
+      in
+      Bytes.unsafe_set k.cls (r0 + i) (Char.unsafe_chr cl)
+    done
+  done
+
 let composite k ~(fg : t) ~bg ~(mask : Ffi.bytes8) ~(dst : t) =
   let w = k.w in
   let fgd = fg.d and dd = dst.d in
+  classify k mask;
   Pool.rows k.pool k.h (fun lo hi ->
       for y = lo to hi - 1 do
-        let r0 = k.my.i0.(y) * k.mw and r1 = k.my.i1.(y) * k.mw in
+        let j = k.my.i0.(y) in
+        let r0 = j * k.mw and r1 = k.my.i1.(y) * k.mw in
         let fy = k.my.f.(y) in
         let b0 = k.by.i0.(y) * k.bw * 3 and b1 = k.by.i1.(y) * k.bw * 3 in
         let gy = k.by.f.(y) in
         for x = 0 to w - 1 do
-          let x0 = k.mx.i0.(x) and x1 = k.mx.i1.(x) and fx = k.mx.f.(x) in
-          let top = (get mask (r0 + x0) * (256 - fx)) + (get mask (r0 + x1) * fx)
-          and bot = (get mask (r1 + x0) * (256 - fx)) + (get mask (r1 + x1) * fx) in
-          let m = ((top * (256 - fy)) + (bot * fy)) lsr 16 in
-          let m = m + (m lsr 7) in
+          let x0 = k.mx.i0.(x) in
+          let cl = Char.code (Bytes.unsafe_get k.cls (r0 + x0)) in
           let i = ((y * w) + x) * 3 in
-          if m = 256 then (
+          if cl = 1 then (
             set dd i (get fgd i);
             set dd (i + 1) (get fgd (i + 1));
             set dd (i + 2) (get fgd (i + 2)))
-          else
-            match bg with
-            | Full b ->
-                let bd = b.d in
-                for c = 0 to 2 do
-                  set dd (i + c)
-                    (((get fgd (i + c) * m) + (get bd (i + c) * (256 - m))) lsr 8)
-                done
-            | Small b ->
-                let bd = b.d in
-                let c0 = k.bx.i0.(x) * 3 and c1 = k.bx.i1.(x) * 3 in
-                let gx = k.bx.f.(x) in
-                for c = 0 to 2 do
-                  let top =
-                    (get bd (b0 + c0 + c) * (256 - gx)) + (get bd (b0 + c1 + c) * gx)
-                  and bot =
-                    (get bd (b1 + c0 + c) * (256 - gx)) + (get bd (b1 + c1 + c) * gx)
-                  in
-                  let v = ((top * (256 - gy)) + (bot * gy)) lsr 16 in
-                  set dd (i + c) (((get fgd (i + c) * m) + (v * (256 - m))) lsr 8)
-                done
+          else begin
+            let m =
+              if cl = 0 then 0
+              else
+                let x1 = k.mx.i1.(x) and fx = k.mx.f.(x) in
+                let top = (get mask (r0 + x0) * (256 - fx)) + (get mask (r0 + x1) * fx)
+                and bot = (get mask (r1 + x0) * (256 - fx)) + (get mask (r1 + x1) * fx) in
+                let m = ((top * (256 - fy)) + (bot * fy)) lsr 16 in
+                m + (m lsr 7)
+            in
+            if m = 256 then (
+              set dd i (get fgd i);
+              set dd (i + 1) (get fgd (i + 1));
+              set dd (i + 2) (get fgd (i + 2)))
+            else
+              match bg with
+              | Full b ->
+                  let bd = b.d in
+                  if m = 0 then (
+                    set dd i (get bd i);
+                    set dd (i + 1) (get bd (i + 1));
+                    set dd (i + 2) (get bd (i + 2)))
+                  else
+                    for c = 0 to 2 do
+                      set dd (i + c)
+                        (((get fgd (i + c) * m) + (get bd (i + c) * (256 - m))) lsr 8)
+                    done
+              | Small b ->
+                  let bd = b.d in
+                  let c0 = k.bx.i0.(x) * 3 and c1 = k.bx.i1.(x) * 3 in
+                  let gx = k.bx.f.(x) in
+                  for c = 0 to 2 do
+                    let top =
+                      (get bd (b0 + c0 + c) * (256 - gx)) + (get bd (b0 + c1 + c) * gx)
+                    and bot =
+                      (get bd (b1 + c0 + c) * (256 - gx)) + (get bd (b1 + c1 + c) * gx)
+                    in
+                    let v = ((top * (256 - gy)) + (bot * gy)) lsr 16 in
+                    set dd (i + c) (((get fgd (i + c) * m) + (v * (256 - m))) lsr 8)
+                  done
+          end
         done
       done)
 

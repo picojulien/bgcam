@@ -1,0 +1,4 @@
+(executable
+ (name bgcam_watch)
+ (public_name bgcam-watch)
+ (libraries unix))

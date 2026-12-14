@@ -39,6 +39,9 @@ module Cam = struct
     = "bgcam_cam_open"
 
   external read : t -> bytes8 -> bool = "bgcam_cam_read"
+
+  (* Libère la webcam ; sans effet si elle l'est déjà. *)
+  external close : t -> unit = "bgcam_cam_close"
 end
 
 module Out = struct

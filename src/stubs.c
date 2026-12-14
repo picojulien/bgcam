@@ -443,6 +443,22 @@ CAMLprim value bgcam_cam_open(value dev, value w, value h, value fps) {
   CAMLreturn(res);
 }
 
+/* Libère la webcam : arrête le flux, rend les tampons et ferme le fichier. */
+CAMLprim value bgcam_cam_close(value cam) {
+  CAMLparam1(cam);
+  struct cam *c = Ptr_val(cam);
+  if (c) {
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    xioctl(c->fd, VIDIOC_STREAMOFF, &type);
+    for (unsigned i = 0; i < CAM_BUFS; i++)
+      if (c->start[i] && c->start[i] != MAP_FAILED) munmap(c->start[i], c->len[i]);
+    close(c->fd);
+    free(c);
+    Ptr_val(cam) = NULL;
+  }
+  CAMLreturn(Val_unit);
+}
+
 static inline uint8_t clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
 static void yuyv_to_rgb(const uint8_t *src, uint8_t *dst, size_t pixels) {

@@ -333,6 +333,8 @@ let run (live : Live.t) ~config_path ~backgrounds (preview : Img.t) =
       let px = !px in
       rect 0 0 !ww !wh c_back;
       draw_preview preview;
+      if live.standby then
+        ignore (text ~c:c_accent (vx + 12) (vy + 12) "EN VEILLE : aucun lecteur, webcam libérée");
       rect (px - 8) 0 (pw + 16) !wh c_panel;
       ignore (text ~c:c_dim (px + 10) 14 "DÉTOURAGE");
       ignore (text ~c:c_dim (px + 10) (top 4 - section_gap + 14) "FOND");

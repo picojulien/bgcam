@@ -28,6 +28,7 @@ type t = {
   mutable fired : string; (* dernier geste déclenché *)
   mutable current : string; (* fond affiché *)
   mutable fps : float;
+  mutable standby : bool; (* webcam libérée : personne ne lit la sortie *)
   mutable presence : float; (* part de l'image occupée par la personne *)
   (* demande de fond venue de la fenêtre, appliquée par la boucle vidéo *)
   request : string option Atomic.t;
@@ -54,6 +55,7 @@ let of_config (c : Config.t) =
     fired = "";
     current = "";
     fps = 0.;
+    standby = false;
     presence = 0.;
     request = Atomic.make None;
   }

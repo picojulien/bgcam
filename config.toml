@@ -48,10 +48,10 @@ rate = 0.40
 
 # Fonds nommés : WebP animé (joué en boucle), WebP fixe, JPEG, ou vidéo
 # (WebM, MP4, MKV, MOV, GIF, lue en boucle par ffmpeg, depuis le début à
-# chaque sélection), ou scène : un dossier de clips. Dans une scène, les
-# clips sans tiret sont des états joués en boucle (le premier par ordre
-# alphabétique au départ), "a-b" la transition de a vers b ; redemander la
-# scène (même geste) passe à l'état suivant par sa transition.
+# chaque sélection), ou scène : un dossier décrit par un fichier
+# scene.json (états : images fixes ou clips en boucle ; transitions : suites
+# d'étapes {file, start, stop} jouées une fois). Redemander la scène (même
+# geste) passe à l'état suivant par sa transition. Format : README.md.
 [backgrounds]
 # vaisseau = "~/Vidéos/fonds/vaisseau"       # dossier : scène
 # espace = "~/Vidéos/fonds/espace.webm"

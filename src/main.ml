@@ -413,6 +413,25 @@ let rec apply b action =
         | _ -> ());
       b.current <- name
 
+(* Repos (aucun lecteur sur la webcam virtuelle) : les processus ffmpeg des
+   fonds s'arrêtent ; à la reprise, le fond courant repart (une scène dans son
+   état courant, une vidéo du début). *)
+let pause_backgrounds b =
+  Hashtbl.iter
+    (fun _ -> function
+      | Video (_, r) ->
+          Option.iter stop_video !r;
+          r := None
+      | Scene sc -> scene_stop sc
+      | Loop _ -> ())
+    b.loops
+
+let resume_backgrounds b w h =
+  match Hashtbl.find_opt b.loops b.current with
+  | Some (Video (path, r)) when !r = None -> r := Some (start_video path w h)
+  | Some (Scene sc) -> scene_play_state sc w h
+  | _ -> ()
+
 (* Action d'un geste. Un geste lié à une scène, fait pendant qu'une autre
    scène est affichée (deux variantes d'un même décor, par exemple), fait
    avancer la scène affichée au lieu d'en changer ; depuis un fond qui n'est
@@ -453,6 +472,40 @@ type watcher = {
 }
 
 let debug_gestures = ref false
+
+(* Saut de segmentation : si l'image a peu bougé depuis la dernière trame
+   segmentée, on réutilise le masque (la composition, elle, utilise la trame
+   fraîche). [skip_thr] = seuil sur le mouvement (0 : désactivé). *)
+let skip_thr = ref 0.
+let debug_motion = ref false
+let max_reuse = 1.0 (* secondes : resegmentation forcée *)
+
+(* Mouvement entre [frame] et la grille [ref_] (64x36 échantillons de vert) :
+   plus forte différence moyenne par cellule de 4x4 échantillons (16x9). Si
+   [store], [ref_] est remplacée par la trame courante. *)
+let motion ?(cur = Array.make (64 * 36) 0) (frame : Img.t) ref_ ~store =
+  for j = 0 to 35 do
+    let y = ((2 * j) + 1) * frame.h / 72 in
+    for i = 0 to 63 do
+      let x = ((2 * i) + 1) * frame.w / 128 in
+      cur.((j * 64) + i) <- Bigarray.Array1.unsafe_get frame.d ((((y * frame.w) + x) * 3) + 1)
+    done
+  done;
+  let worst = ref 0 in
+  for cj = 0 to 8 do
+    for ci = 0 to 15 do
+      let sum = ref 0 in
+      for j = 0 to 3 do
+        for i = 0 to 3 do
+          let k = (((cj * 4) + j) * 64) + (ci * 4) + i in
+          sum := !sum + abs (cur.(k) - ref_.(k))
+        done
+      done;
+      if !sum > !worst then worst := !sum
+    done
+  done;
+  if store then Array.blit cur 0 ref_ 0 (64 * 36);
+  float !worst /. 16.
 
 (* Enregistrement d'un geste : [samples] plongements, pris après un délai
    pour laisser le temps de se mettre en place. *)
@@ -513,8 +566,21 @@ let watch_gestures (cfg : Config.t) (live : Live.t) hands w =
      une pose tenue que la reconnaissance fait hésiter entre deux gestes ne
      redéclenche pas. *)
   let last_hit = Hashtbl.create 8 and fired = Hashtbl.create 8 in
+  let g_ref = Array.make (64 * 36) 0 and g_cur = Array.make (64 * 36) 0 in
+  let g_t = ref 0. and g_desc = ref "" in
   while true do
     take w local;
+    (* Sans main vue et sans mouvement depuis la dernière analyse : on ne
+       relance pas le détecteur de paume (resynchro forcée chaque seconde). *)
+    let idle =
+      !skip_thr > 0. && !g_desc = "pas de main"
+      && now () -. !g_t < max_reuse
+      && motion ~cur:g_cur local g_ref ~store:false < !skip_thr
+    in
+    if idle then Unix.sleepf 0.1
+    else begin
+    ignore (motion ~cur:g_cur local g_ref ~store:true);
+    g_t := now ();
     let began = now () in
     let seen, desc =
       if not (Hands.embed hands local) then (None, "pas de main")
@@ -539,6 +605,7 @@ let watch_gestures (cfg : Config.t) (live : Live.t) hands w =
         | _ -> (None, desc)
     in
     live.seen <- desc;
+    g_desc := desc;
     if !debug_gestures && desc <> !last_seen then (
       log "vu : %s" desc;
       last_seen := desc);
@@ -569,6 +636,7 @@ let watch_gestures (cfg : Config.t) (live : Live.t) hands w =
        absente la plupart du temps. *)
     let period = if desc = "pas de main" then 0.2 else 0.1 in
     Unix.sleepf (Float.max 0. (period -. (now () -. began)))
+    end
   done
 
 let watch cfg live record w =
@@ -604,12 +672,18 @@ let offer w (frame : Img.t) =
 (* ------------------------------------------------------------------------
    Boucle principale *)
 
+(* Fichier où bgcam-watch retrouve le processus à signaler. *)
+let pidfile () =
+  Option.map (fun d -> Filename.concat d "bgcam.pid") (Sys.getenv_opt "XDG_RUNTIME_DIR")
+
 let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~record ~ui =
   let cfg = Config.load config in
   let cfg = match camera with Some d -> { cfg with cam_device = d } | None -> cfg in
   let cfg = match flip with Some f -> { cfg with flip = f } | None -> cfg in
   if not (List.mem cfg.flip [ "none"; "horizontal"; "h"; "vertical"; "v"; "both"; "hv" ]) then
     failwith (Printf.sprintf "flip = %S : none, horizontal, vertical ou both" cfg.flip);
+  (* Repos : fermer et rouvrir la webcam (seulement quand c'est elle la source). *)
+  let idle_ctl = ref None in
   (* Source : webcam, ou image fixe pour les essais. *)
   let next_frame, (frame : Img.t) =
     match input with
@@ -640,7 +714,21 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
         if (w, h) <> (cfg.width, cfg.height) then
           log "la webcam impose %dx%d au lieu de %dx%d" w h cfg.width cfg.height;
         let img = Img.create w h in
-        ((fun () -> Ffi.Cam.read cam img.d), img)
+        let cam = ref (Some cam) in
+        idle_ctl :=
+          Some
+            ( (fun () ->
+                Option.iter Ffi.Cam.close !cam;
+                cam := None),
+              fun () ->
+                match Ffi.Cam.open_ cfg.cam_device cfg.width cfg.height cfg.fps with
+                | c, _, _ ->
+                    cam := Some c;
+                    true
+                | exception Failure msg ->
+                    log "webcam indisponible : %s" msg;
+                    false );
+        ((fun () -> match !cam with Some c -> Ffi.Cam.read c img.d | None -> false), img)
   in
   let cfg = { cfg with width = frame.w; height = frame.h } in
   let w = cfg.width and h = cfg.height in
@@ -667,6 +755,9 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
   (* Personne accordée au fond : gains par canal, lissés dans le temps. *)
   let lit = Img.create w h and light = ref (1., 1., 1.) in
   let flipped = Img.create w h in
+  let dim_cache = Img.create w h and dim_key = ref None in
+  let seg_ref = Array.make (64 * 36) 0 and seg_primed = ref false and seg_t = ref 0. in
+  let mv_max = ref 0. and n_skipped = ref 0 in
   let match_light (bg : Img.t) mask =
     let pr, pg, pb, pw = Img.masked_mean frame mask Seg.size ~inv:false in
     let br, bgr, bb, bw = Img.masked_mean bg mask Seg.size ~inv:true in
@@ -730,12 +821,50 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
   List.iter
     (fun s -> Sys.set_signal s (Sys.Signal_handle (fun _ -> Atomic.set stop true)))
     [ Sys.sigint; Sys.sigterm ];
+  (* bgcam-watch signale la présence (SIGUSR1) ou l'absence (SIGUSR2) de
+     lecteur sur la webcam virtuelle ; au repos la webcam est libérée. *)
+  let active = Atomic.make true and idle = ref false in
+  Sys.set_signal Sys.sigusr1 (Sys.Signal_handle (fun _ -> Atomic.set active true));
+  Sys.set_signal Sys.sigusr2 (Sys.Signal_handle (fun _ -> Atomic.set active false));
+  (if record = None && not no_output then
+     match pidfile () with
+     | Some p -> (
+         let me = string_of_int (Unix.getpid ()) in
+         try
+           Out_channel.with_open_text p (fun oc -> output_string oc (me ^ "\n"));
+           at_exit (fun () ->
+               try
+                 if String.trim (In_channel.with_open_text p In_channel.input_all) = me then
+                   Sys.remove p
+               with Sys_error _ -> ())
+         with Sys_error _ -> ())
+     | None -> ());
   while
        (not (Atomic.get stop))
        && (match max_frames with Some m -> !n < m | None -> true)
        && not (match watcher with Some wt -> Atomic.get wt.finished | None -> false)
      do
-       if next_frame () then begin
+       let want_idle =
+         (not (Atomic.get active)) && Option.is_some !idle_ctl
+       in
+       if want_idle && not !idle then (
+         Option.iter (fun (suspend, _) -> suspend ()) !idle_ctl;
+         pause_backgrounds bgs;
+         idle := true;
+         live.standby <- true;
+         log "aucun lecteur : webcam libérée");
+       if !idle && not want_idle then (
+         match !idle_ctl with
+         | Some (_, resume) when resume () ->
+             resume_backgrounds bgs w h;
+             idle := false;
+             live.standby <- false;
+             last_present := now ();
+             tick := now ();
+             log "lecteur présent : webcam rouverte"
+         | _ -> Unix.sleepf 1.);
+       if !idle then Unix.sleepf 0.1
+       else if next_frame () then begin
          Option.iter
            (fun wt ->
              offer wt frame;
@@ -763,9 +892,31 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
          (* Fond image ou vidéo, assombri si besoin (présence ou absence) dans
             une copie : ni la personne ni les zones du masque de la scène ne
             sont touchées. *)
-         let full ?keep (img : Img.t) =
+         let full ?keep ?(static = false) (img : Img.t) =
            let img =
              if !brightness > 0.999 && live.brightness > 0.999 then img
+             else if static then (
+               (* Image fixe : l'assombrissement ne change que si ses
+                  paramètres changent, on le garde d'une trame à l'autre. *)
+               let key = (img, keep, !brightness, live.brightness, live.absent_warm) in
+               let same =
+                 match !dim_key with
+                 | Some (i, k, b, g, w) ->
+                     let i', k', b', g', w' = key in
+                     i == i'
+                     && (match (k, k') with
+                        | None, None -> true
+                        | Some a, Some b -> a == b
+                        | _ -> false)
+                     && b = b' && g = g' && w = w'
+                 | None -> false
+               in
+               if not same then (
+                 Bigarray.Array1.blit img.d dim_cache.d;
+                 Img.dim ?keep ~gain:live.brightness dim_cache !brightness
+                   ~warm:live.absent_warm;
+                 dim_key := Some key);
+               dim_cache)
              else (
                Bigarray.Array1.blit img.d dimmed.d;
                Img.dim ?keep ~gain:live.brightness dimmed !brightness ~warm:live.absent_warm;
@@ -781,7 +932,28 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
             match bgs.current with
             | "none" -> frame
             | name ->
-                let mask = Seg.mask seg frame in
+                let mask =
+                  let t = now () in
+                  let mv = motion frame seg_ref ~store:false in
+                  let skip =
+                    !skip_thr > 0. && !seg_primed && mv < !skip_thr
+                    && t -. !seg_t < max_reuse
+                  in
+                  if !debug_motion then (
+                    if skip then incr n_skipped;
+                    mv_max := Float.max !mv_max mv;
+                    if !n mod 60 = 59 then (
+                      log "mouvement max %.2f (sur 60 trames), segmentations sautées %d/60"
+                        !mv_max !n_skipped;
+                      mv_max := 0.;
+                      n_skipped := 0));
+                  if skip then seg.mask
+                  else (
+                    ignore (motion frame seg_ref ~store:true);
+                    seg_primed := true;
+                    seg_t := t;
+                    Seg.mask seg frame)
+                in
                 let draw bg =
                   let fg =
                     match bg with
@@ -798,7 +970,10 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
                    draw (Img.Small blur.small))
                  else
                    match Hashtbl.find bgs.loops name with
-                   | Loop l -> draw (full (loop_frame l (now () -. bgs.since)))
+                   | Loop l ->
+                       draw
+                         (full ~static:(Array.length l.frames = 1)
+                            (loop_frame l (now () -. bgs.since)))
                    | Video (_, r) ->
                        (* La trame ne doit pas changer pendant la composition. *)
                        let v = Option.get !r in
@@ -815,7 +990,7 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
                                  | Some from when k < 1. ->
                                      Img.blend from v.front k fading;
                                      full ?keep fading
-                                 | _ -> full ?keep v.front)
+                                 | _ -> full ?keep ~static:(v.pid = 0) v.front)
                            in
                            draw bg
                        | _ ->
@@ -858,6 +1033,8 @@ let () =
       ("--input", opt input, "FICHIER  vidéo (lue en boucle) ou image JPEG traitée à la place de la webcam");
       ("--snapshot", opt snapshot, "JPEG  enregistre la dernière trame produite (essais)");
       ("--ui", Arg.Set ui, " ouvre la fenêtre de réglage (aperçu et réglages en direct)");
+      ("--skip-seg", Arg.Set_float skip_thr, "SEUIL ne resegmente pas si le mouvement (écart moyen de vert sur 0..255, pire cellule) est sous SEUIL (0 : désactivé ; essayer 2 à 6)");
+      ("--debug-motion", Arg.Set debug_motion, " journalise le mouvement mesuré et les segmentations sautées");
       ("--debug-gestures", Arg.Set debug_gestures, " journalise ce que voit la reconnaissance de gestes");
       ("--record", opt record, "NOM  enregistre un geste personnel puis s'arrête");
       ("--samples", Arg.Set_int samples, "N  nombre d'exemples à enregistrer (défaut : 100)");
