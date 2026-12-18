@@ -12,6 +12,8 @@ fps = 30
 device = "/dev/video10"
 
 [background]
+# Rendu de la personne (camera, skeleton ou santa).
+avatar = "camera"
 # Fond au démarrage : "blur", "none" (image brute) ou un nom de [backgrounds].
 default = "blur"
 # Force du flou (rayon en pixels, à la résolution de sortie).

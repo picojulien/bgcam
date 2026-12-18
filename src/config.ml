@@ -1,6 +1,17 @@
 (* Configuration : sous-ensemble de TOML (sections, chaînes, nombres,
    booléens), suffisant pour config.toml. *)
 
+type avatar = Camera | Skeleton | Santa | Model of string
+
+let avatar_name = function Camera -> "camera" | Skeleton -> "skeleton" | Santa -> "santa" | Model name -> name
+
+let parse_avatar = function
+  | "camera" -> Camera
+  | "skeleton" -> Skeleton
+  | "santa" -> Santa
+  | "" -> invalid_arg "avatar vide"
+  | name -> Model name
+
 type t = {
   cam_device : string;
   width : int;
@@ -8,6 +19,8 @@ type t = {
   fps : int;
   out_device : string;
   flip : string; (* retournement du fond : none, horizontal, vertical ou both *)
+  avatar : avatar;
+  avatars : (string * string) list;
   default_bg : string;
   blur : int;
   brightness : float; (* luminosité du fond, personne présente *)
@@ -104,6 +117,10 @@ let load path =
     fps = get "camera" "fps" int_of_string 30;
     out_device = get "output" "device" str "/dev/video10";
     flip = get "background" "flip" str (get "output" "flip" str "none");
+    avatar =
+      get "background" "avatar" parse_avatar
+        (if get "background" "skeleton" bool_of_string false then Skeleton else Camera);
+    avatars = List.map (fun (name, dir) -> (name, expand_home dir)) (section "avatars");
     default_bg = get "background" "default" str "blur";
     blur = get "background" "blur" int_of_string 25;
     brightness = get "background" "brightness" float_of_string 1.;

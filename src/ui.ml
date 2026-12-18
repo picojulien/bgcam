@@ -162,7 +162,7 @@ let button_at buttons x y =
 (* ------------------------------------------------------------------------
    Fenêtre *)
 
-let run (live : Live.t) ~config_path ~backgrounds (preview : Img.t) =
+let run (live : Live.t) ~config_path ~backgrounds ~avatars (preview : Img.t) =
   sdl_open "bgcam — réglages" !ww !wh 16;
   sdl_min_size min_w min_h;
   let n_bg = List.length backgrounds in
@@ -255,12 +255,28 @@ let run (live : Live.t) ~config_path ~backgrounds (preview : Img.t) =
         })
       backgrounds
   in
+  let builtin = [Config.Camera; Skeleton; Santa] in
+  let models = List.filter_map
+    (fun name -> match Config.parse_avatar name with Model _ as model -> Some model | _ -> None) avatars in
+  let rec next_avatar current = function
+    | a :: b :: _ when a = current -> b
+    | _ :: rest -> next_avatar current rest
+    | [] -> Config.Camera
+  in
   let buttons =
     bg_buttons
     @ [
         {
-          blabel = (fun () -> "Fond : refaire (état suivant)");
-          place = (fun () -> (vx, ctl_y (), 290, 34));
+          blabel = (fun () ->
+            match live.avatar with Config.Camera -> "Avatar" | Skeleton -> "Squelette" | Santa -> "Père Noël" | Model name -> Filename.basename name);
+          place = (fun () -> (vx, ctl_y (), 120, 34));
+          act = (fun () ->
+            live.avatar <- next_avatar live.avatar (builtin @ models));
+          on = (fun () -> live.avatar <> Config.Camera);
+        };
+        {
+          blabel = (fun () -> "État suivant");
+          place = (fun () -> (vx + 128, ctl_y (), 162, 34));
           act = (fun () -> Atomic.set live.request (Some live.current));
           on = (fun () -> false);
         };
@@ -344,8 +360,10 @@ let run (live : Live.t) ~config_path ~backgrounds (preview : Img.t) =
       let ty = vy + !vh + 10 in
       ignore
         (text vx ty
-           (Printf.sprintf "Fond : %s    %.0f i/s    silhouette %.0f %%" live.current
-              live.fps (live.presence *. 100.)));
+           (Printf.sprintf "Fond : %s    %.0f i/s    %s" live.current live.fps
+              (if live.avatar <> Config.Camera then
+                 if live.presence > 0. then "Avatar suivi" else "Avatar hors champ"
+               else Printf.sprintf "silhouette %.0f %%" (live.presence *. 100.))));
       ignore (text ~c:c_dim vx (ty + 22) ("Vu : " ^ live.seen));
       ignore (text ~c:c_dim vx (ty + 44) ("Dernier geste : " ^ live.fired));
       if Unix.gettimeofday () < !status_until then
@@ -357,8 +375,8 @@ let run (live : Live.t) ~config_path ~backgrounds (preview : Img.t) =
   done;
   sdl_close ()
 
-let start live ~config_path ~backgrounds preview =
+let start live ~config_path ~backgrounds ~avatars preview =
   ignore
     (Domain.spawn (fun () ->
-         try run live ~config_path ~backgrounds preview
+         try run live ~config_path ~backgrounds ~avatars preview
          with Failure e -> prerr_endline ("bgcam: fenêtre de réglage : " ^ e)))

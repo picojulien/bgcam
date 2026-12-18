@@ -5,15 +5,15 @@
  (preprocess
   (per_module
    ((pps ppx_deriving_yojson)
-    scene_conf)))
+    scene_conf avatar_model)))
  (flags
   (:standard -w -64))
  (ocamlopt_flags
   (:standard -O3 -unsafe -inline 200))
  (foreign_stubs
   (language c)
-  (names stubs ui_stubs)
+  (names stubs ui_stubs holistic_stubs)
   (flags
    (:standard -O3 -Wall)))
  (link_flags
-  (-cclib -ltensorflow-lite -cclib -ljpeg -cclib -lwebpdemux -cclib -lwebp -cclib -lSDL2 -cclib -lSDL2_ttf)))
+  (-cclib -ldl -cclib -ltensorflow-lite -cclib -ljpeg -cclib -lwebpdemux -cclib -lwebp -cclib -lSDL2 -cclib -lSDL2_ttf)))

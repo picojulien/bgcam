@@ -793,14 +793,14 @@ let offer w (frame : Img.t) =
 let pidfile () =
   Option.map (fun d -> Filename.concat d "bgcam.pid") (Sys.getenv_opt "XDG_RUNTIME_DIR")
 
-let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~record ~ui =
+let run ~avatar_override ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~record ~ui =
   let cfg = Config.load config in
   let cfg = match camera with Some d -> { cfg with cam_device = d } | None -> cfg in
   let cfg = match flip with Some f -> { cfg with flip = f } | None -> cfg in
   if not (List.mem cfg.flip [ "none"; "horizontal"; "h"; "vertical"; "v"; "both"; "hv" ]) then
     failwith (Printf.sprintf "flip = %S : none, horizontal, vertical ou both" cfg.flip);
   (* Repos : fermer et rouvrir la webcam (seulement quand c'est elle la source). *)
-  let idle_ctl = ref None in
+  let idle_ctl = ref None and video_input = ref None in
   (* Source : webcam, ou image fixe pour les essais. *)
   let next_frame, (frame : Img.t) =
     match input with
@@ -808,6 +808,7 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
         (* Vidéo lue en boucle par ffmpeg, à la place de la webcam. *)
         if not (Sys.file_exists path) then failwith (path ^ " : fichier absent");
         let v = start_video path cfg.width cfg.height in
+        video_input := Some v;
         while not (Atomic.get v.primed || Atomic.get v.ended) do
           Unix.sleepf 0.01
         done;
@@ -863,7 +864,69 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
   let bgs = backgrounds cfg in
   Option.iter (apply bgs) bg;
   let live = Live.of_config cfg in
-  let seg = Seg.create live in
+  Option.iter (fun avatar -> live.avatar <- avatar) avatar_override;
+  let avatar_models = Hashtbl.create 4 in
+  let model name =
+    match Hashtbl.find_opt avatar_models name with
+    | Some model -> model
+    | None ->
+        let dir = Option.value (List.assoc_opt name cfg.avatars) ~default:(Config.expand_home name) in
+        let model = Avatar_model.open_dir dir in
+        Hashtbl.add avatar_models name model;
+        model
+  in
+  let tracker = ref None in
+  let release_tracker () =
+    Option.iter Skeleton.stop !tracker;
+    tracker := None
+  in
+  let track () =
+    let task =
+      match !tracker with
+      | Some t -> t
+      | None ->
+          log "initialisation du suivi de pose";
+          let t = Skeleton.start () in
+          tracker := Some t;
+          t
+    in
+    Skeleton.detect task frame;
+    task
+  in
+  let seg = lazy (Seg.create live) in
+  let pose_missing_since = ref None and pose_sleeping = ref false in
+  let next_presence_check = ref 0. in
+  let reset_pose () =
+    release_tracker ();
+    pose_missing_since := None;
+    pose_sleeping := false
+  in
+  let avatar_pose () =
+    let t = now () in
+    (* Il suffit d'une silhouette pour relancer le suivi détaillé. *)
+    if !pose_sleeping && t >= !next_presence_check then (
+      next_presence_check := t +. 0.25;
+      let detector = Lazy.force seg in
+      ignore (Seg.mask detector frame);
+      if detector.coverage >= 0.012 then pose_sleeping := false);
+    if !pose_sleeping then None
+    else
+      let task = track () in
+      if Skeleton.present task then (
+        pose_missing_since := None;
+        Some task)
+      else (
+        (match !pose_missing_since with
+        | None -> pose_missing_since := Some t
+        | Some since when t -. since >= 0.8 ->
+            release_tracker ();
+            pose_missing_since := None;
+            pose_sleeping := true;
+            next_presence_check := t +. 0.25;
+            log "suivi de pose en veille"
+        | _ -> ());
+        None)
+  in
   (* Le flou est recréé quand sa force change dans la fenêtre de réglage. *)
   let blur = ref (Img.blur_create w h ~strength:live.blur) and blur_strength = ref live.blur in
   let comp = Img.compositor (Img.Pool.create 4) ~w ~h ~mw:Seg.size ~mh:Seg.size in
@@ -926,11 +989,11 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
     if ui then (
       let p = Img.create w h in
       Ui.start live ~config_path:(Option.value config ~default:Config.default_path)
-        ~backgrounds:bgs.order p;
+        ~backgrounds:bgs.order ~avatars:(List.map fst cfg.avatars) p;
       Some p)
     else None
   in
-  let start = now () and n = ref 0 and shown = ref frame in
+  let start = now () and n = ref 0 and shown = ref result in
   let tick = ref (now ()) in
   (* Absence : sans personne détectée pendant [absent_delay] s, le fond
      (image, vidéo, scène) baisse jusqu'à [absent_brightness]. *)
@@ -983,6 +1046,7 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
        if want_idle && not !idle then (
          Option.iter (fun (suspend, _) -> suspend ()) !idle_ctl;
          pause_backgrounds bgs;
+         reset_pose ();
          idle := true;
          live.standby <- true;
          log "aucun lecteur : webcam libérée");
@@ -1008,13 +1072,29 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
            blur_strength := live.blur;
            blur := Img.blur_create w h ~strength:live.blur);
          let blur = !blur in
+         (* Décider une fois par trame. En mode squelette la caméra ne
+            fournit que les articulations, même en mode brut ou flou. *)
+         let avatar =
+           match live.avatar with
+           | Config.Camera -> reset_pose (); None
+           | style -> Some (style, avatar_pose ())
+         in
+         (match avatar with
+         | Some (Config.Model name, _) ->
+             Avatar_model.refresh (model name) ~warn:(log "%s")
+         | _ -> ());
+         let coverage =
+           match avatar with
+           | Some (_, task) -> if Option.is_some task then 1. else 0.
+           | None -> (Lazy.force seg).coverage
+         in
          let delay, duration = teleport_settings bgs in
          (* Absence : sans personne détectée (silhouette sous 3 % de l'image à
             la trame précédente) pendant [absent_delay] s, le fond baisse vers
             [absent_brightness] en 1,5 s, et remonte en 1 s au retour. *)
          (let t = now () and dt = now () -. !tick in
-          live.presence <- seg.coverage;
-          if seg.coverage > 0.03 then last_present := t;
+          live.presence <- coverage;
+          if coverage > 0.03 then last_present := t;
           let absent = t -. !last_present > live.absent_delay in
           if absent <> !away then (
             away := absent;
@@ -1070,61 +1150,78 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
          in
          (shown :=
             match bgs.current with
-            | "none" -> frame
+            | "none" when Option.is_none avatar -> frame
             | name ->
-                let seg_mask =
-                  let t = now () in
-                  let mv = motion frame seg_ref ~store:false in
-                  let skip =
-                    !skip_thr > 0. && !seg_primed && mv < !skip_thr
-                    && t -. !seg_t < max_reuse
-                  in
-                  if !debug_motion then (
-                    if skip then incr n_skipped;
-                    mv_max := Float.max !mv_max mv;
-                    if !n mod 60 = 59 then (
-                      log "mouvement max %.2f (sur 60 trames), segmentations sautées %d/60"
-                        !mv_max !n_skipped;
-                      mv_max := 0.;
-                      n_skipped := 0));
-                  if skip then seg.mask
-                  else (
-                    ignore (motion frame seg_ref ~store:true);
-                    seg_primed := true;
-                    seg_t := t;
-                    Seg.mask seg frame)
+                let draw =
+                  match avatar with
+                  | Some (style, task) ->
+                    seg_primed := false;
+                    tele_t0 := infinity;
+                    (fun bg ->
+                      (match bg with
+                      | Img.Full img -> Bigarray.Array1.blit img.d result.d
+                      | Img.Small _ -> Bigarray.Array1.fill result.d 28);
+                      Option.iter (fun task ->
+                        match style with
+                        | Config.Santa -> Santa.draw task result
+                        | Config.Skeleton -> Skeleton.draw task result
+                        | Config.Model name -> Avatar_model.draw (model name) task result
+                        | Config.Camera -> ()) task)
+                  | None ->
+                    let seg = Lazy.force seg in
+                    let seg_mask =
+                      let t = now () in
+                      let mv = motion frame seg_ref ~store:false in
+                      let skip =
+                        !skip_thr > 0. && !seg_primed && mv < !skip_thr
+                        && t -. !seg_t < max_reuse
+                      in
+                      if !debug_motion then (
+                        if skip then incr n_skipped;
+                        mv_max := Float.max !mv_max mv;
+                        if !n mod 60 = 59 then (
+                          log "mouvement max %.2f (sur 60 trames), segmentations sautées %d/60"
+                            !mv_max !n_skipped;
+                          mv_max := 0.;
+                          n_skipped := 0));
+                      if skip then seg.mask
+                      else (
+                        ignore (motion frame seg_ref ~store:true);
+                        seg_primed := true;
+                        seg_t := t;
+                        Seg.mask seg frame)
+                    in
+                    (* Phase de téléportation : [p] vaut None hors effet, sinon
+                         l'avancement (< 0 : encore caché). *)
+                    let tele =
+                      teleport_phase ~delay ~duration ~away:!away ~start:tele_t0 (now ())
+                    in
+                    let mask =
+                      match tele with
+                      | None -> seg_mask
+                      | Some p when p < 0. ->
+                          Bigarray.Array1.fill fx_mask 0;
+                          fx_mask
+                      | Some p ->
+                          Img.teleport_mask ~size:Seg.size p !n seg_mask fx_mask;
+                          fx_mask
+                    in
+                    (fun bg ->
+                      let fg =
+                        match bg with
+                        | Img.Full b when live.match_light > 0.01 -> (
+                            match match_light b mask with Some l -> l | None -> frame)
+                        | _ ->
+                            light := (1., 1., 1.);
+                            frame
+                      in
+                      Img.composite comp ~fg ~bg ~mask ~dst:result;
+                      match tele with
+                      | Some p when p >= 0. -> Img.teleport_glow comp result seg_mask p !n
+                      | _ -> ())
                 in
-                (* Phase de téléportation : [p] vaut None hors effet, sinon
-                     l'avancement (< 0 : encore caché). *)
-                let tele =
-                  teleport_phase ~delay ~duration ~away:!away ~start:tele_t0 (now ())
-                in
-                let mask =
-                  match tele with
-                  | None -> seg_mask
-                  | Some p when p < 0. ->
-                      Bigarray.Array1.fill fx_mask 0;
-                      fx_mask
-                  | Some p ->
-                      Img.teleport_mask ~size:Seg.size p !n seg_mask fx_mask;
-                      fx_mask
-                in
-                let draw bg =
-                  let fg =
-                    match bg with
-                    | Img.Full b when live.match_light > 0.01 -> (
-                        match match_light b mask with Some l -> l | None -> frame)
-                    | _ ->
-                        light := (1., 1., 1.);
-                        frame
-                  in
-                  Img.composite comp ~fg ~bg ~mask ~dst:result;
-                  match tele with
-                  | Some p when p >= 0. -> Img.teleport_glow comp result seg_mask p !n
-                  | _ -> ()
-                in
-                (if name = "blur" then (
-                   Img.blur_update blur frame;
+                (if name = "blur" || name = "none" then (
+                   if Option.is_none avatar then Img.blur_update blur frame;
                    draw (Img.Small blur.small))
                  else
                    match Hashtbl.find bgs.loops name with
@@ -1153,7 +1250,7 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
                            draw bg
                        | _ ->
                            (* Avant la première trame : le flou. *)
-                           Img.blur_update blur frame;
+                           if Option.is_none avatar then Img.blur_update blur frame;
                            draw (Img.Small blur.small)));
                 result);
          Option.iter (fun o -> Ffi.Out.write o !shown.d) out;
@@ -1172,13 +1269,15 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
       | Scene sc -> scene_stop sc
       | _ -> ())
     bgs.loops;
+  Option.iter stop_video !video_input;
+  release_tracker ();
   if !n > 0 then report ();
   Option.iter (fun path -> Img.save_jpeg path !shown) snapshot
 
 let () =
   let config = ref None and bg = ref None and no_output = ref false in
   let input = ref None and snapshot = ref None and max_frames = ref None in
-  let camera = ref None and flip = ref None in
+  let camera = ref None and flip = ref None and avatar_override = ref None in
   let record = ref None and samples = ref 100 and ui = ref false in
   let opt r = Arg.String (fun s -> r := Some s) in
   let spec =
@@ -1190,6 +1289,12 @@ let () =
       ("--flip", opt flip, "SENS  retourne le fond (pas la personne) : none, horizontal (miroir), vertical (haut/bas) ou both");
       ("--input", opt input, "FICHIER  vidéo (lue en boucle) ou image JPEG traitée à la place de la webcam");
       ("--snapshot", opt snapshot, "JPEG  enregistre la dernière trame produite (essais)");
+      ("--avatar", Arg.String (fun name -> avatar_override := Some (Config.parse_avatar name)),
+       "NOM|DOSSIER  sélectionne un avatar animé");
+      ("--skeleton", Arg.Unit (fun () -> avatar_override := Some Config.Skeleton),
+       " remplace la personne par un squelette animé");
+      ("--santa", Arg.Unit (fun () -> avatar_override := Some Config.Santa),
+       " remplace la personne par un Père Noël animé");
       ("--ui", Arg.Set ui, " ouvre la fenêtre de réglage (aperçu et réglages en direct)");
       ("--skip-seg", Arg.Set_float skip_thr, "SEUIL ne resegmente pas si le mouvement (écart moyen de vert sur 0..255, pire cellule) est sous SEUIL (0 : désactivé ; le bruit de la caméra donne 2 à 6 selon la lumière, essayer 8)");
       ("--debug-motion", Arg.Set debug_motion, " journalise le mouvement mesuré et les segmentations sautées");
@@ -1203,7 +1308,7 @@ let () =
     (fun a -> raise (Arg.Bad ("argument inattendu : " ^ a)))
     "bgcam [options]";
   try
-    run ~config:!config ~bg:!bg ~camera:!camera ~flip:!flip ~no_output:!no_output ~input:!input
+    run ~avatar_override:!avatar_override ~config:!config ~bg:!bg ~camera:!camera ~flip:!flip ~no_output:!no_output ~input:!input
       ~snapshot:!snapshot ~max_frames:!max_frames ~ui:!ui
       ~record:
         (Option.map

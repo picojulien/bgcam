@@ -8,6 +8,7 @@ type t = {
   mutable enter : float;
   mutable leave : float;
   mutable rate : float;
+  mutable avatar : Config.avatar;
   mutable blur : int;
   (* absence *)
   mutable brightness : float;
@@ -39,6 +40,7 @@ let of_config (c : Config.t) =
     enter = c.seg_enter;
     leave = c.seg_leave;
     rate = c.seg_rate;
+    avatar = c.avatar;
     blur = c.blur;
     brightness = c.brightness;
     absent_brightness = c.absent_brightness;
@@ -66,6 +68,7 @@ let to_config l =
     ("segmentation", "enter", Printf.sprintf "%.2f" l.enter);
     ("segmentation", "leave", Printf.sprintf "%.2f" l.leave);
     ("segmentation", "rate", Printf.sprintf "%.2f" l.rate);
+    ("background", "avatar", Printf.sprintf "%S" (Config.avatar_name l.avatar));
     ("background", "blur", string_of_int l.blur);
     ("background", "brightness", Printf.sprintf "%.2f" l.brightness);
     ("background", "absent_brightness", Printf.sprintf "%.2f" l.absent_brightness);

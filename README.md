@@ -5,8 +5,8 @@ floute le fond ou le remplace (image, vidéo en boucle, scène animée), et
 publie le résultat sur une caméra virtuelle utilisable dans Meet, Zoom,
 Jitsi… Des gestes de la main changent le fond.
 
-Écrit en OCaml 5. Le C (`src/stubs.c`, `src/ui_stubs.c`) se limite aux appels
-de bibliothèques système : TFLite (inférence), V4L2 (capture et sortie),
+Écrit en OCaml 5. Le C assure les appels aux bibliothèques
+TFLite et MediaPipe (inférence), V4L2 (capture et sortie),
 libjpeg, libwebp, SDL2 (fenêtre de réglage).
 
 ## Installation
@@ -178,6 +178,92 @@ bgcam [--config FICHIER] [--bg NOM] [--camera DEV | --input FICHIER] [--ui] [--d
 
 Ctrl-C arrête bgcam proprement.
 
+## Avatars animés
+
+```bash
+bgcam --santa --bg examples/plage --ui
+```
+
+Le bouton d’avatar alterne entre la caméra, le squelette et le Père Noël.
+Pour retrouver le choix au démarrage, enregistrez les réglages ou indiquez
+`avatar = "santa"` dans `[background]`. Les options `--santa` et
+`--skeleton` choisissent l’avatar au lancement.
+
+Avec un avatar, la caméra sert uniquement au suivi local et aux gestes.
+L’aperçu, les captures et la sortie virtuelle affichent le décor et un
+personnage articulé. Si la personne sort du champ, seul le décor reste.
+Le suivi de la pose est libéré quand on désactive l’avatar. Lorsque
+l’avatar reste sélectionné sans personne à l’écran, le détourage vérifie
+le retour quatre fois par seconde et relance le suivi détaillé.
+Un fond uni remplace les modes flou et brut, ainsi que l’attente de
+la première image d’un clip. Désactiver le bouton rétablit le rendu
+habituel, y compris la caméra brute si `none` est sélectionné.
+
+Le suivi concerne une personne. Le crâne suit les yeux et la mâchoire
+quand le visage est assez grand. De loin, la pose donne une estimation de
+l’orientation de la tête. Les phalanges sont dessinées quand les mains
+sont suivies. Les gestes de commande et les transitions automatiques
+restent actifs. La téléportation de la silhouette est suspendue.
+
+Le premier lancement du mode télécharge le modèle Holistic et extrait
+la bibliothèque C de la distribution MediaPipe 1.2.3 pour Linux x86-64.
+Il faut `curl`, `unzip`, `sha256sum`, `libegl1` et `libgles2`. Les fichiers
+sont vérifiés par SHA-256 et conservés dans `~/.cache/bgcam` (ou
+`$XDG_CACHE_HOME/bgcam`). Python n’est pas requis. Compter environ
+140 Mio sur disque. Le test `contrib/test-skeleton.sh` compare les
+sorties avec deux entrées synthétiques, sans ouvrir de webcam.
+
+### Modèles dans un dossier
+
+Les exemples `examples/avatars/pere-noel` et `examples/avatars/squelette`
+utilisent des pièces photoréalistes en PNG transparent.
+
+```bash
+bgcam --avatar examples/avatars/pere-noel --bg noel --ui
+```
+
+L’exemple `examples/avatars/squelette-dessin` utilise seulement des traits
+et des formes déclarés dans `avatar.json`. Essayez-le avec
+`bgcam --avatar examples/avatars/squelette-dessin --bg examples/plage --ui`.
+
+Pour choisir ces modèles dans l’interface, déclarez leurs dossiers dans
+`config.toml`. Le bouton d’avatar parcourt aussi les modèles déclarés.
+
+```toml
+[background]
+avatar = "pere-noel"
+
+[avatars]
+pere-noel = "~/tools/bgcam/examples/avatars/pere-noel"
+squelette-photo = "~/tools/bgcam/examples/avatars/squelette"
+squelette-dessin = "~/tools/bgcam/examples/avatars/squelette-dessin"
+```
+
+Chaque dossier contient un `avatar.json` et ses pièces. Modifiez le JSON ou
+remplacez un PNG pour voir le résultat à chaud. En cas d’erreur, bgcam garde
+le dernier modèle valide. Les deux modèles suivent l’orientation de
+la tête. Le Père Noël anime aussi le regard, les paupières et la bouche
+quand ces points sont visibles. La mandibule du squelette s’ouvre avec la bouche.
+
+Le JSON contient une liste ordonnée de `layers`. Chaque calque définit
+`from` et `toward` comme deux listes d’indices. Leur moyenne définit
+l’origine et la direction du repère. Les indices vont de 0 à 32 pour le
+corps, de 33 à 53 pour la main gauche, de 54 à 74 pour la main droite et
+de 75 à 552 pour le visage. Un calque est masqué si l’un de ses points
+manque. `unless_visible` permet de définir un calque de secours, visible
+tant que les points indiqués ne sont pas tous suivis.
+
+Un `sprite` place un PNG local dans le rectangle `a`–`b`, exprimé en
+longueurs du segment. Utilisez `vertical: true` lorsque le haut de
+l’image doit pointer vers l’origine du segment et `mirror: true` pour
+retourner l’image. Un calque peut aussi dessiner des `strokes` avec
+`a`, `b`, `radius` et une couleur hexadécimale comme `"c5b495"`.
+Pour une photo de visage, le champ `face` d’un sprite indique `eyes`
+(deux centres, de gauche à droite dans l’image) et `mouth` (centre de
+la bouche). Ces positions vont de 0 à 1 sur le PNG. Sur un sprite séparé
+de mandibule, `jaw_travel` donne sa course maximale, en proportion de
+la hauteur du sprite.
+
 ## Fonds
 
 Déclarés dans `[backgrounds]` de la configuration :
@@ -344,7 +430,7 @@ une pose qui ne ressemble pas à la main au repos.
 ## Fenêtre de réglage
 
 `bgcam --ui` ouvre une fenêtre avec l'aperçu de la sortie, ce que voit la
-reconnaissance de gestes, des boutons pour choisir le fond (« refaire » passe
+reconnaissance de gestes, des boutons pour choisir le fond (« État suivant » passe
 à l'état suivant d'une scène) et des curseurs pour les seuils du détourage,
 la force du flou et les réglages des gestes. Les changements s'appliquent
 tout de suite ; « Enregistrer les réglages » les écrit dans le fichier de
@@ -354,6 +440,8 @@ tourner. Les boutons « Fond miroir ↔ » et « Fond haut/bas ↕ » retournent
 fond, sans toucher à la personne.
 
 ## Organisation du code
+
+- `src/skeleton.ml` et `src/holistic_stubs.c` assurent le suivi et le dessin du squelette.
 
 - `src/main.ml` : fonds, scènes, déclenchement des gestes, boucle principale.
 - `watch/bgcam_watch.ml` : surveillance des lecteurs de la webcam virtuelle (`bgcam-watch`).
