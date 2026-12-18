@@ -811,6 +811,11 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
   (* Absence : sans personne détectée pendant [absent_delay] s, le fond
      (image, vidéo, scène) baisse jusqu'à [absent_brightness]. *)
   let last_present = ref (now ()) and brightness = ref 1. and away = ref false in
+  (* Retour après une absence : la personne reste cachée [teleport_delay] s
+     (le temps que la lumière remonte), puis se matérialise en
+     [teleport_time] s. [tele_t0] : instant du retour, [infinity] sinon. *)
+  let tele_t0 = ref infinity in
+  let fx_mask = Ffi.bytes8 (Seg.size * Seg.size) in
   let report () =
     let dt = now () -. start in
     log "%d trames en %.1f s (%.1f i/s), fond %s" !n dt (float !n /. dt) bgs.current
@@ -884,6 +889,7 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
           let absent = t -. !last_present > live.absent_delay in
           if absent <> !away then (
             away := absent;
+            tele_t0 := if absent || cfg.teleport_delay < 0. then infinity else t;
             log (if absent then "personne absente : fond tamisé" else "personne de retour"));
           let target = if absent then live.absent_brightness else 1. in
           brightness :=
@@ -932,7 +938,7 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
             match bgs.current with
             | "none" -> frame
             | name ->
-                let mask =
+                let seg_mask =
                   let t = now () in
                   let mv = motion frame seg_ref ~store:false in
                   let skip =
@@ -954,6 +960,29 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
                     seg_t := t;
                     Seg.mask seg frame)
                 in
+                (* Phase de téléportation : [p] vaut None hors effet, sinon
+                     l'avancement (< 0 : encore caché). *)
+                let tele =
+                  (* Tant que le fond est tamisé (absence), personne n'est
+                     montré : une main ou une épaule sous le seuil de
+                     détection (3 %) ne doit pas apparaître avant l'effet. *)
+                  if !away && cfg.teleport_delay >= 0. then Some (-1.)
+                  else if !tele_t0 = infinity then None
+                  else
+                    let e = now () -. !tele_t0 -. cfg.teleport_delay in
+                    let p = e /. Float.max 0.1 cfg.teleport_time in
+                    if p >= 1. then (tele_t0 := infinity; None) else Some p
+                in
+                let mask =
+                  match tele with
+                  | None -> seg_mask
+                  | Some p when p < 0. ->
+                      Bigarray.Array1.fill fx_mask 0;
+                      fx_mask
+                  | Some p ->
+                      Img.teleport_mask ~size:Seg.size p !n seg_mask fx_mask;
+                      fx_mask
+                in
                 let draw bg =
                   let fg =
                     match bg with
@@ -963,7 +992,10 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
                         light := (1., 1., 1.);
                         frame
                   in
-                  Img.composite comp ~fg ~bg ~mask ~dst:result
+                  Img.composite comp ~fg ~bg ~mask ~dst:result;
+                  match tele with
+                  | Some p when p >= 0. -> Img.teleport_glow comp result seg_mask p !n
+                  | _ -> ()
                 in
                 (if name = "blur" then (
                    Img.blur_update blur frame;

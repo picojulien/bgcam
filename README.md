@@ -245,7 +245,11 @@ Sans geste, `blur` (flou) et `none` (image brute) sont toujours disponibles.
 `brightness` (section `[background]`) règle la luminosité du fond derrière
 la personne, sans toucher à la personne. Quand personne n'est détecté devant la caméra pendant `absent_delay`
 secondes, le fond (image, vidéo ou scène) baisse jusqu'à
-`absent_brightness`, puis revient dès le retour.
+`absent_brightness`, puis revient dès le retour. Au retour, la personne reste
+cachée `teleport_delay` secondes (2 par défaut, le temps que la lumière
+remonte) puis se matérialise de bas en haut en `teleport_time` secondes (1,6),
+dans un scintillement de particules dorées, comme une téléportation de
+Star Trek. `teleport_delay = -1` supprime l'effet.
 
 `match_light` (0 à 1, défaut 0,5) rapproche la luminosité de la personne de
 celle du fond visible autour d'elle, et très légèrement sa teinte, pour

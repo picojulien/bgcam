@@ -13,6 +13,8 @@ type t = {
   brightness : float; (* luminosité du fond, personne présente *)
   absent_brightness : float; (* luminosité du fond quand personne n'est là *)
   absent_delay : float;
+  teleport_delay : float; (* retour : attente avant la matérialisation ; < 0 : pas d'effet *)
+  teleport_time : float; (* durée de la matérialisation *)
   absent_warm : float; (* atténuation supplémentaire des couleurs chaudes *)
   match_light : float; (* rapprochement des couleurs de la personne de celles du fond *)
   backgrounds : (string * string) list; (* nom, chemin, dans l'ordre du fichier *)
@@ -108,6 +110,8 @@ let load path =
     absent_brightness = get "background" "absent_brightness" float_of_string 0.35;
     absent_delay = get "background" "absent_delay" float_of_string 3.;
     absent_warm = get "background" "absent_warm" float_of_string 2.;
+    teleport_delay = get "background" "teleport_delay" float_of_string 2.;
+    teleport_time = get "background" "teleport_time" float_of_string 1.6;
     match_light = get "background" "match_light" float_of_string 0.5;
     backgrounds = List.map (fun (k, v) -> (k, expand_home v)) (section "backgrounds");
     gestures = get "gestures" "enabled" bool_of_string true;

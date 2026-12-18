@@ -301,6 +301,70 @@ let composite k ~(fg : t) ~bg ~(mask : Ffi.bytes8) ~(dst : t) =
       done)
 
 (* ------------------------------------------------------------------------
+   Téléportation : la personne se matérialise de bas en haut dans un
+   scintillement de particules. Le masque (size x size) est tronqué cellule
+   par cellule selon l'avancement [p] (0..1), puis un halo doré est peint sur
+   les cellules qui viennent d'apparaître. *)
+
+let tele_band = 0.25 (* largeur du front de matérialisation *)
+let tele_glow = 0.15 (* queue lumineuse derrière le front *)
+
+let hash3 a b c =
+  let h = (a * 73856093) lxor (b * 19349663) lxor (c * 83492791) in
+  let h = (h lxor (h lsr 13)) * 1274126177 in
+  float ((h lxor (h lsr 16)) land 0xffff) /. 65535.
+
+(* Distance au front de la cellule (i, j) : < 0 pas encore là, [0, band[
+   en cours de matérialisation, au-delà matérialisée. *)
+let tele_depth ~size p i j =
+  let y = float j /. float (size - 1) in
+  let th = (0.65 *. (1. -. y)) +. (0.35 *. hash3 i j 0) in
+  (p *. (1. +. tele_band +. tele_glow)) -. th
+
+(* Les cellules du front clignotent (une trame sur deux environ). *)
+let tele_visible i j n = hash3 i j ((n / 2) + 1) > 0.4
+
+let teleport_mask ~size p n (src : Ffi.bytes8) (dst : Ffi.bytes8) =
+  for j = 0 to size - 1 do
+    for i = 0 to size - 1 do
+      let k = (j * size) + i in
+      let d = tele_depth ~size p i j in
+      set dst k
+        (if d < 0. then 0
+         else if d < tele_band && not (tele_visible i j n) then 0
+         else get src k)
+    done
+  done
+
+let teleport_glow k (dst : t) (mask : Ffi.bytes8) p n =
+  let size = k.mw and w = k.w and h = k.h in
+  for j = 0 to size - 1 do
+    let y0 = j * h / size and y1 = ((j + 1) * h / size) - 1 in
+    for i = 0 to size - 1 do
+      let d = tele_depth ~size p i j in
+      if d >= 0. && d < tele_band +. tele_glow && get mask ((j * size) + i) > 128
+         && (d >= tele_band || tele_visible i j n)
+      then begin
+        let a =
+          if d < tele_band then 0.2 +. (0.7 *. (1. -. (d /. tele_band)))
+          else 0.2 *. (1. -. ((d -. tele_band) /. tele_glow))
+        in
+        let a = int_of_float (a *. 256.) in
+        let x0 = i * w / size and x1 = ((i + 1) * w / size) - 1 in
+        for y = y0 to y1 do
+          for x = x0 to x1 do
+            let o = ((y * w) + x) * 3 in
+            let mix c v = set dst.d (o + c) (get dst.d (o + c) + (((v - get dst.d (o + c)) * a) asr 8)) in
+            mix 0 255;
+            mix 1 215;
+            mix 2 120
+          done
+        done
+      end
+    done
+  done
+
+(* ------------------------------------------------------------------------
    Échantillonnage vers les entrées des modèles (flottants 0..1). *)
 
 (* Valeur bilinéaire du canal [c] au point (x, y), noir hors de l'image. *)

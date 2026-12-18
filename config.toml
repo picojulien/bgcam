@@ -28,6 +28,12 @@ absent_delay = 3.0
 # chaleur C = (rouge - bleu) / 255 est multiplié par
 # absent_brightness^(1 + absent_warm * C). 0 = tamisage uniforme.
 absent_warm = 2.0
+# Au retour, la personne n'apparaît pas tout de suite : la lumière remonte,
+# puis après teleport_delay secondes elle se matérialise de bas en haut en
+# teleport_time secondes (effet de téléportation). Un délai négatif
+# supprime l'effet.
+teleport_delay = 2.0
+teleport_time = 1.6
 # Rapproche la luminosité de la personne de celle du fond (image, vidéo,
 # scène), et un peu sa teinte : 0 = rien, 1 = fort. Gain borné, lissé ~1 s.
 match_light = 0.5
