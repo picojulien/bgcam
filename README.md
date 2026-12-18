@@ -110,8 +110,9 @@ utilisateur systemd. Sans `bgcam-watch`, bgcam travaille en permanence.
 (écart moyen de vert, 0..255, sur la cellule la plus agitée d'une grille 16x9),
 bgcam réutilise le masque précédent (la composition utilise toujours l'image
 fraîche) et ne relance pas le détecteur de mains quand aucune main n'est vue.
-Une resegmentation est forcée chaque seconde. Avec une C920, le bruit du
-capteur donne environ 2 (objectif caché) : `--skip-seg 4` convient.
+Une resegmentation est forcée chaque seconde. Le bruit du capteur dépend de la
+lumière : environ 2 avec l'objectif caché, 4,5 à 6 dans une pièce sombre
+(C920, scène fixe). Prendre un seuil au-dessus (par exemple `--skip-seg 8`).
 `--debug-motion` journalise le mouvement mesuré et le nombre de sauts.
 
 ### 5. Configuration

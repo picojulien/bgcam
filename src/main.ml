@@ -1033,7 +1033,7 @@ let () =
       ("--input", opt input, "FICHIER  vidéo (lue en boucle) ou image JPEG traitée à la place de la webcam");
       ("--snapshot", opt snapshot, "JPEG  enregistre la dernière trame produite (essais)");
       ("--ui", Arg.Set ui, " ouvre la fenêtre de réglage (aperçu et réglages en direct)");
-      ("--skip-seg", Arg.Set_float skip_thr, "SEUIL ne resegmente pas si le mouvement (écart moyen de vert sur 0..255, pire cellule) est sous SEUIL (0 : désactivé ; essayer 2 à 6)");
+      ("--skip-seg", Arg.Set_float skip_thr, "SEUIL ne resegmente pas si le mouvement (écart moyen de vert sur 0..255, pire cellule) est sous SEUIL (0 : désactivé ; le bruit de la caméra donne 2 à 6 selon la lumière, essayer 8)");
       ("--debug-motion", Arg.Set debug_motion, " journalise le mouvement mesuré et les segmentations sautées");
       ("--debug-gestures", Arg.Set debug_gestures, " journalise ce que voit la reconnaissance de gestes");
       ("--record", opt record, "NOM  enregistre un geste personnel puis s'arrête");
