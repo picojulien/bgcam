@@ -1,0 +1,22 @@
+# Exemple : fond « plage » et gestes.
+#   poing        -> flou
+#   V            -> pas d'effet (image brute)
+#   main à plat  -> la plage (jour) ; quand la personne quitte le champ, la
+#                   scène passe à la nuit par le crépuscule, et revient au
+#                   jour à son retour (voir scene.json : on_absent, on_present).
+#
+# Utilisation : bgcam --config examples/plage/config.toml --ui
+# (adapter le chemin de [backgrounds] si le dépôt n'est pas dans ~/tools/bgcam)
+
+[background]
+default = "plage"
+
+[backgrounds]
+plage = "~/tools/bgcam/examples/plage"
+
+[gestures]
+enabled = true
+
+[gestures.map]
+Closed_Fist = "blur"
+Victory = "none"

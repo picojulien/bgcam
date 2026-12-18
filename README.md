@@ -226,15 +226,60 @@ segment de film (`file`, `start` en secondes, 0 par défaut, `stop`, jusqu'à
 la fin par défaut) ou une image affichée `stop` - `start` secondes. Sans
 transition entre deux états, on passe de l'un à l'autre par un fondu.
 
+`on_absent` et `on_present` (facultatifs, noms d'états) font rejoindre à la
+scène, par sa transition, un état quand la personne quitte le champ (après
+`absent_delay`) et un autre à son retour. La scène gère alors seule
+l'absence : le fond n'est plus tamisé. `examples/plage/` en est un exemple
+complet, avec des images seulement : plage de jour (`jour`), de nuit (`nuit`),
+crépuscule comme étape de transition, et main à plat pour sélectionner
+la plage. Le fichier `config.toml` associe le poing au flou et le V à l'image brute
+(`bgcam --config examples/plage/config.toml --ui`). Pour des transitions
+animées, remplacer l'étape image par un clip (`"file": "jour-nuit.webm"`).
+
 Sans `scene.json`, la scène est déduite des noms de fichiers : les clips
 sans tiret sont des états (ordre alphabétique) et `a-b` est la transition
 de `a` vers `b`. À nom égal, une image l'emporte sur une vidéo.
 
-Le geste associé à une scène l'affiche dans son premier état ; refait quand
-la scène est affichée, il passe à l'état suivant par la transition (ignoré
-pendant une transition). Fait pendant qu'une autre scène est affichée
-(deux variantes d'un même décor, par exemple), il fait avancer celle-ci ;
-depuis le flou ou l'image brute, il ramène la dernière scène affichée. Un fondu de 0,6 s masque le raccord quand une
+Le fichier `scene.json` de la plage contient les réglages suivants au
+même niveau que `start`.
+
+```json
+{
+  "gesture": "Open_Palm",
+  "gesture_options": { "advance": false, "min_score": 0.60, "hold": 0.18, "grace": 0.16 }
+}
+```
+
+Quand la plage est sélectionnée, la main ouverte la rappelle depuis le flou
+ou la vue brute. Avec `advance` à `false`, répéter
+le geste laisse la scène telle quelle. Les transitions automatiques
+d’absence et de retour restent actives. Par défaut, `advance` vaut `true`
+et répéter le geste fait avancer la scène.
+
+Les options locales remplacent les réglages globaux de confiance
+(`min_score`) et de maintien (`hold`, en secondes) pour ce geste.
+`grace` indique combien de secondes de détection manquée on tolère
+pendant le maintien (0 par défaut). Le déclenchement exige une détection
+positive. Par exemple, `"gesture_options": {"hold": 0.5}` fixe le maintien
+à 500 ms pour le geste de la scène.
+
+Choisissez une scène dans l’interface, avec `--bg` ou comme fond par
+défaut. Seul le geste de ce dossier est alors actif, y compris après un
+passage au flou ou à la vue brute. Par exemple, `engage` fait avancer Noël
+mais reste sans effet sur la plage. La main ouverte ne quitte pas Noël.
+Si bgcam démarre sur le flou sans scène sélectionnée, seuls les gestes
+globaux de `[gestures.map]` sont disponibles. Ces associations explicites
+restent prioritaires. Un clic sur la scène déjà active dans l’interface
+demande toujours le passage à l’état suivant.
+
+bgcam relit le `scene.json` du dossier sélectionné toutes les 500 ms.
+Les réglages du geste et de la téléportation changent en cours de lecture. Si les états ou
+transitions changent, bgcam attend la fin de la transition en cours et
+conserve l’état atteint si son nom existe toujours. En cas d’erreur de
+lecture du JSON, la dernière configuration valide reste active. Les
+autres dossiers sont relus à leur prochaine sélection.
+
+Un fondu de 0,6 s masque le raccord quand une
 boucle est interrompue. Un fichier `masque.jpg` facultatif dans le dossier
 indique en blanc les zones à ne pas tamiser en l'absence de personne (une
 fenêtre sur l'extérieur, par exemple). Les clips ne sont pas fournis : n'importe quelles
@@ -250,6 +295,13 @@ cachée `teleport_delay` secondes (2 par défaut, le temps que la lumière
 remonte) puis se matérialise de bas en haut en `teleport_time` secondes (1,6),
 dans un scintillement de particules dorées, comme une téléportation de
 Star Trek. `teleport_delay = -1` supprime l'effet.
+
+Chaque dossier peut redéfinir `teleport_delay` et `teleport_time` en
+secondes dans `scene.json`, au même niveau que `start`. Chaque clé omise
+reprend sa valeur dans `[background]`. La plage utilise
+`"teleport_delay": -1.0` pour afficher immédiatement la personne à son
+retour pendant que la scène passe de la nuit au jour. Un délai de
+`0.0` lance la matérialisation sans attente.
 
 `match_light` (0 à 1, défaut 0,5) rapproche la luminosité de la personne de
 celle du fond visible autour d'elle, et très légèrement sa teinte, pour

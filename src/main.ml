@@ -164,6 +164,7 @@ let snapshot v = Mutex.protect v.vm (fun () -> Img.copy v.front)
 type step = { path : string; start : float; stop : float option }
 
 type scene = {
+  conf : Scene_conf.t;
   stills : (string * video) list; (* images fixes déjà décodées, par chemin *)
   states : (string * string) array; (* nom, chemin *)
   trans : (string * string * step list) list; (* de, vers, étapes *)
@@ -175,6 +176,9 @@ type scene = {
   mutable player : video option;
   mutable fade_from : Img.t option; (* fondu depuis cette image… *)
   mutable fade_t0 : float; (* …commencé à cet instant *)
+  on_absent : int option; (* état à rejoindre à la sortie du champ *)
+  on_present : int option; (* … et au retour *)
+  mutable pending : int option; (* état demandé, en attente de la fin d'une transition *)
   keep : Ffi.bytes8 option;
       (* masque.jpg : zones non tamisées en l'absence de personne *)
 }
@@ -221,9 +225,15 @@ let conf_of_names dir =
               })
       named
   in
-  { Scene_conf.start = None; states; transitions }
+  { Scene_conf.start = None; gesture = None; gesture_options = Scene_conf.Gesture.default;
+    teleport_delay = None; teleport_time = None;
+    states; transitions; on_absent = None; on_present = None }
 
-let load_scene dir w h =
+let scene_config dir =
+  let path = Filename.concat dir "scene.json" in
+  if Sys.file_exists path then Scene_conf.load path else conf_of_names dir
+
+let load_scene dir (conf : Scene_conf.t) w h =
   let keep =
     let path = Filename.concat dir "masque.jpg" in
     if not (Sys.file_exists path) then None
@@ -235,8 +245,6 @@ let load_scene dir w h =
       done;
       Some k
   in
-  let conf_path = Filename.concat dir "scene.json" in
-  let conf = if Sys.file_exists conf_path then Scene_conf.load conf_path else conf_of_names dir in
   let at f = Filename.concat dir f in
   if conf.states = [] then failwith (dir ^ " : aucun état");
   let states = Array.of_list (List.map (fun (s : Scene_conf.State.t) -> (s.name, at s.file)) conf.states) in
@@ -266,6 +274,7 @@ let load_scene dir w h =
          @ List.concat_map (fun (_, _, steps) -> List.map (fun s -> s.path) steps) trans))
   in
   {
+    conf;
     stills = List.map (fun p -> (p, load_still p w h)) images;
     states;
     trans;
@@ -277,6 +286,9 @@ let load_scene dir w h =
     player = None;
     fade_from = None;
     fade_t0 = 0.;
+    on_absent = Option.map index conf.on_absent;
+    on_present = Option.map index conf.on_present;
+    pending = None;
     keep;
   }
 
@@ -312,15 +324,16 @@ let scene_stop sc =
   sc.queue <- []
 
 let scene_enter sc w h =
+  sc.pending <- None;
   sc.state <- sc.first;
   sc.target <- None;
   sc.queue <- [];
   scene_play_state sc w h
 
-(* Passe à l'état suivant ; sans effet pendant une transition. *)
-let scene_advance sc w h =
-  if sc.target = None then begin
-    let next = (sc.state + 1) mod Array.length sc.states in
+(* Rejoint l'état [next] par sa transition (un fondu s'il n'y en a pas) ;
+   sans effet pendant une transition ou si la scène y est déjà. *)
+let scene_goto sc w h next =
+  if sc.target = None && next <> sc.state then begin
     let init = Option.map snapshot sc.player in
     let a = fst sc.states.(sc.state) and b = fst sc.states.(next) in
     log "scène : %s -> %s" a b;
@@ -334,6 +347,15 @@ let scene_advance sc w h =
         scene_play_state sc ?init ~fade:true w h
   end
 
+(* Passe à l'état suivant ; sans effet pendant une transition. *)
+let scene_advance sc w h = scene_goto sc w h ((sc.state + 1) mod Array.length sc.states)
+
+(* Absence ou retour : l'état voulu est rejoint tout de suite, ou à la fin
+   de la transition en cours. *)
+let scene_want sc w h state =
+  sc.pending <- Some state;
+  scene_goto sc w h state
+
 (* À chaque trame : une étape terminée laisse place à la suivante, la
    dernière à la boucle de l'état atteint, en reprenant la dernière image. *)
 let scene_tick sc w h =
@@ -342,15 +364,22 @@ let scene_tick sc w h =
       let over = if v.pid = 0 then now () >= sc.step_end else Atomic.get v.ended in
       if over then begin
         let init = snapshot v in
+        (* Les images se fondent entre elles ; les segments de film se
+           raccordent par une coupe. *)
+        let fade_next path = v.pid = 0 || is_image path in
         match sc.queue with
         | st :: rest ->
             sc.queue <- rest;
-            scene_play_step sc ~init st w h
+            scene_play_step sc ~init ~fade:(fade_next st.path) st w h
         | [] ->
             sc.state <- next;
             sc.target <- None;
-            scene_play_state sc ~init w h
+            scene_play_state sc ~init ~fade:(v.pid = 0 || is_image (snd sc.states.(next))) w h
       end
+  | None, Some _ -> (
+      match sc.pending with
+      | Some s when s <> sc.state -> scene_goto sc w h s
+      | _ -> sc.pending <- None)
   | _ -> ()
 
 type source = Loop of loop | Video of string * video option ref | Scene of scene
@@ -367,8 +396,33 @@ type backgrounds = {
   loops : (string, source) Hashtbl.t;
   mutable current : string;
   mutable since : float;
-  mutable last_scene : string option; (* dernière scène affichée *)
+  mutable selected : string option; (* conservée pendant le flou et la vue brute *)
+  scene_gesture : Scene_conf.binding Atomic.t;
+  mutable reload_error : string option;
 }
+
+(* Relire la description avant de quitter le fond actif. Si elle n'a pas
+   changé, conserver les images décodées. *)
+let prepare b name =
+  match List.assoc_opt name b.cfg.backgrounds with
+  | Some path when Sys.file_exists path && Sys.is_directory path ->
+      let conf = scene_config path in
+      (match Hashtbl.find_opt b.loops name with
+      | Some (Scene sc) when sc.conf = conf -> ()
+      | _ ->
+          let sc = load_scene path conf b.cfg.width b.cfg.height in
+          Hashtbl.replace b.loops name (Scene sc));
+      b.selected <- Some name;
+      b.reload_error <- None;
+      Atomic.set b.scene_gesture (Scene_conf.binding name conf);
+      log "scène %s : geste %s" name (Option.value conf.gesture ~default:"(aucun)")
+  | Some path when not (Hashtbl.mem b.loops name) ->
+      let ext = String.lowercase_ascii (Filename.extension path) in
+      if not (Sys.file_exists path) then failwith (path ^ " : fichier absent");
+      Hashtbl.replace b.loops name
+        (if List.mem ext video_exts then Video (path, ref None)
+         else Loop (load_loop path b.cfg.width b.cfg.height))
+  | _ -> ()
 
 let rec apply b action =
   match action with
@@ -378,18 +432,14 @@ let rec apply b action =
       let j = if action = "next" then i + 1 else i + n - 1 in
       apply b (List.nth b.order (j mod n))
   | name when not (List.mem name b.order) -> log "fond inconnu : %S" name
-  | name ->
-      (match List.assoc_opt name b.cfg.backgrounds with
-      | Some path when not (Hashtbl.mem b.loops name) ->
-          let ext = String.lowercase_ascii (Filename.extension path) in
-          Hashtbl.replace b.loops name
-            (if Sys.file_exists path && Sys.is_directory path then Scene (load_scene path b.cfg.width b.cfg.height)
-             else if List.mem ext video_exts then (
-               if not (Sys.file_exists path) then failwith (path ^ " : fichier absent");
-               Video (path, ref None))
-             else Loop (load_loop path b.cfg.width b.cfg.height))
-      | _ -> ());
-      if name <> b.current then (
+  | name when name = b.current -> (
+      match Hashtbl.find_opt b.loops name with
+      | Some (Scene sc) -> scene_advance sc b.cfg.width b.cfg.height
+      | _ -> ())
+  | name -> (
+      match prepare b name with
+      | exception (Failure msg | Sys_error msg) -> log "fond %s inchangé : %s" b.current msg
+      | () ->
         log "fond -> %s" name;
         b.since <- now ();
         (* La vidéo quittée s'arrête, celle choisie repart du début. *)
@@ -400,18 +450,16 @@ let rec apply b action =
         | Some (Scene sc) -> scene_stop sc
         | _ -> ());
         (match Hashtbl.find_opt b.loops name with
-        | Some (Scene _) -> b.last_scene <- Some name
+        | Some (Video _ | Loop _) ->
+            b.selected <- None;
+            Atomic.set b.scene_gesture None
         | _ -> ());
+        b.current <- name;
         match Hashtbl.find_opt b.loops name with
         | Some (Video (path, r)) when !r = None ->
             r := Some (start_video path b.cfg.width b.cfg.height)
         | Some (Scene sc) -> scene_enter sc b.cfg.width b.cfg.height
         | _ -> ())
-      else (
-        match Hashtbl.find_opt b.loops name with
-        | Some (Scene sc) -> scene_advance sc b.cfg.width b.cfg.height
-        | _ -> ());
-      b.current <- name
 
 (* Repos (aucun lecteur sur la webcam virtuelle) : les processus ffmpeg des
    fonds s'arrêtent ; à la reprise, le fond courant repart (une scène dans son
@@ -432,27 +480,83 @@ let resume_backgrounds b w h =
   | Some (Scene sc) -> scene_play_state sc w h
   | _ -> ()
 
-(* Action d'un geste. Un geste lié à une scène, fait pendant qu'une autre
-   scène est affichée (deux variantes d'un même décor, par exemple), fait
-   avancer la scène affichée au lieu d'en changer ; depuis un fond qui n'est
-   pas une scène, il ramène la dernière scène affichée. *)
-let gesture_apply b action =
-  let is_scene name =
-    match List.assoc_opt name b.cfg.backgrounds with
-    | Some p -> Sys.file_exists p && Sys.is_directory p
-    | None -> false
-  in
-  if action <> b.current && is_scene action then
-    if is_scene b.current then apply b b.current
-    else
-      (* Depuis le flou ou l'image brute : retour à la dernière scène vue. *)
-      apply b (match b.last_scene with Some s when is_scene s -> s | _ -> action)
-  else apply b action
+(* Relire uniquement la scène choisie. Un réglage de geste ou de retour peut être
+   appliqué pendant un clip. Une nouvelle chronologie attend sa fin. *)
+let refresh_scene b name dir sc =
+  let path = Filename.concat dir "scene.json" in
+  if Sys.file_exists path then (
+    let conf = Scene_conf.load path in
+    if conf <> sc.conf then (
+      let settings_only =
+        { sc.conf with
+          gesture = conf.gesture; gesture_options = conf.gesture_options;
+          teleport_delay = conf.teleport_delay; teleport_time = conf.teleport_time } = conf
+      in
+      if settings_only || sc.target = None then (
+        let next =
+          if settings_only then { sc with conf }
+          else (
+            let w = b.cfg.width and h = b.cfg.height in
+            let next = load_scene dir conf w h in
+            let old_name, old_path = sc.states.(sc.state) in
+            next.state <- Option.value ~default:next.first
+              (Array.find_index (fun (n, _) -> n = old_name) next.states);
+            if snd next.states.(next.state) = old_path then next.player <- sc.player
+            else if sc.player <> None then (
+              scene_play_state next w h;
+              scene_stop sc);
+            next)
+        in
+        Hashtbl.replace b.loops name (Scene next);
+        Atomic.set b.scene_gesture (Scene_conf.binding name conf);
+        log "scène %s : configuration rechargée" name)))
+
+let refresh_selected b =
+  Option.iter
+    (fun name ->
+      match Hashtbl.find_opt b.loops name, List.assoc_opt name b.cfg.backgrounds with
+      | Some (Scene sc), Some dir ->
+          (try
+             refresh_scene b name dir sc;
+             b.reload_error <- None
+           with Failure msg | Sys_error msg ->
+             if b.reload_error <> Some msg then log "scène %s inchangée : %s" name msg;
+             b.reload_error <- Some msg)
+      | _ -> ())
+    b.selected
+
+let teleport_settings b =
+  let cfg = b.cfg in
+  match Hashtbl.find_opt b.loops b.current with
+  | Some (Scene sc) ->
+      (Option.value sc.conf.teleport_delay ~default:cfg.teleport_delay,
+       Option.value sc.conf.teleport_time ~default:cfg.teleport_time)
+  | _ -> (cfg.teleport_delay, cfg.teleport_time)
+
+(* Une désactivation à chaud annule aussi une matérialisation en cours. *)
+let teleport_phase ~delay ~duration ~away ~start t =
+  if delay < 0. then (start := infinity; None)
+  else if away then Some (-1.)
+  else if !start = infinity then None
+  else
+    let p = (t -. !start -. delay) /. Float.max 0.1 duration in
+    if p >= 1. then (start := infinity; None) else Some p
+
+(* Résoudre sur le domaine principal, où la dernière variante est connue. *)
+let gesture_apply b (live : Live.t) key =
+  let action = Scene_conf.resolve ~global:b.cfg.gesture_map ~local:(Atomic.get b.scene_gesture) key in
+  let desc = Printf.sprintf "%s -> %s" key (Option.fold ~none:"(non associé)" ~some:fst action) in
+  log "geste %s" desc;
+  live.fired <- desc;
+  match action with
+  | Some (name, options) when name <> b.current || options.advance -> apply b name
+  | _ -> ()
 
 let backgrounds (cfg : Config.t) =
   let order = ("blur" :: List.map fst cfg.backgrounds) @ [ "none" ] in
   let b =
-    { cfg; order; loops = Hashtbl.create 8; current = "blur"; since = now (); last_scene = None }
+    { cfg; order; loops = Hashtbl.create 8; current = "blur"; since = now ();
+      selected = None; scene_gesture = Atomic.make None; reload_error = None }
   in
   apply b cfg.default_bg;
   b
@@ -467,7 +571,7 @@ type watcher = {
   shared : Img.t;
   mutable fresh : bool;
   mutable idle : bool;
-  action : string option Atomic.t;
+  gesture : string option Atomic.t;
   finished : bool Atomic.t; (* fin de l'enregistrement *)
 }
 
@@ -550,7 +654,22 @@ let record_gesture hands w (r : record) =
 (* Durée d'absence d'un geste avant qu'il puisse redéclencher. *)
 let release = 0.8
 
-let watch_gestures (cfg : Config.t) (live : Live.t) hands w =
+(* Une brève perte de détection conserve le début du geste, mais seule
+   une nouvelle observation positive peut le déclencher. *)
+let held candidate now seen (options : Scene_conf.Gesture.t) default_hold =
+  match seen, !candidate with
+  | None, Some (_, _, last, grace) when now -. last <= grace -> false
+  | None, _ -> candidate := None; false
+  | Some key, prev ->
+      let since =
+        match prev with
+        | Some (old, start, _, _) when old = key -> start
+        | _ -> now
+      in
+      candidate := Some (key, since, now, options.grace);
+      now -. since >= Option.value options.hold ~default:default_hold
+
+let watch_gestures resolve (live : Live.t) hands w =
   let custom = Custom.load ~classify:(fun v -> fst (Hands.classify_vec hands v)) in
   if not (Custom.is_empty custom) then
     log "gestes personnels : %s"
@@ -559,7 +678,7 @@ let watch_gestures (cfg : Config.t) (live : Live.t) hands w =
             (fun g -> Printf.sprintf "%s (vu comme %s)" g (Custom.usual custom g))
             (Custom.gestures custom)));
   let local = Img.create w.shared.w w.shared.h in
-  let candidate = ref None and since = ref 0. in
+  let candidate = ref None in
   let quiet_until = ref 0. and last_seen = ref "" in
   (* Un geste déclenche une fois, puis doit être absent [release] secondes
      (main perdue, ou autre geste vu à sa place) avant de redéclencher :
@@ -573,7 +692,7 @@ let watch_gestures (cfg : Config.t) (live : Live.t) hands w =
     (* Sans main vue et sans mouvement depuis la dernière analyse : on ne
        relance pas le détecteur de paume (resynchro forcée chaque seconde). *)
     let idle =
-      !skip_thr > 0. && !g_desc = "pas de main"
+      !skip_thr > 0. && !candidate = None && !g_desc = "pas de main"
       && now () -. !g_t < max_reuse
       && motion ~cur:g_cur local g_ref ~store:false < !skip_thr
     in
@@ -595,7 +714,8 @@ let watch_gestures (cfg : Config.t) (live : Live.t) hands w =
         in
         (* Un geste prédéfini reconnu avec assurance l'emporte sur un geste
            personnel dont les exemples ressemblent à autre chose. *)
-        let canned = name <> "None" && score >= live.min_score in
+        let options = Option.fold ~none:Scene_conf.Gesture.default ~some:snd (resolve name) in
+        let canned = name <> "None" && score >= Option.value options.min_score ~default:live.min_score in
         match mine with
         | Some (n, v, d)
           when d <= live.max_distance && v > 0.5
@@ -618,34 +738,31 @@ let watch_gestures (cfg : Config.t) (live : Live.t) hands w =
         | _ -> None)
       fired;
     Option.iter (fun name -> Hashtbl.replace last_hit name t) seen;
-    (if seen <> !candidate then (
-       candidate := seen;
-       since := t);
-     match seen with
-     | Some name when t >= !quiet_until && t -. !since >= live.hold
+    let binding = Option.bind seen resolve in
+    let options = Option.fold ~none:Scene_conf.Gesture.default ~some:snd binding in
+    let ready = held candidate t seen options live.hold in
+    (match seen with
+     | Some name when ready && binding <> None && t >= !quiet_until
                      && not (Hashtbl.mem fired name) ->
          Hashtbl.replace fired name ();
          quiet_until := t +. live.cooldown;
-         let action = List.assoc_opt name cfg.gesture_map in
-         log "geste %s -> %s" name (Option.value action ~default:"(non associé)");
-         live.fired <- Printf.sprintf "%s -> %s" name (Option.value action ~default:"(non associé)");
-         if action <> None then Atomic.set w.action action
+         Atomic.set w.gesture (Some name)
      | _ -> ());
     (* Dix analyses par seconde quand une main est visible, cinq sinon :
        le détecteur de paume est le modèle le plus coûteux, et la main est
        absente la plupart du temps. *)
-    let period = if desc = "pas de main" then 0.2 else 0.1 in
+    let period = if desc = "pas de main" && !candidate = None then 0.2 else 0.1 in
     Unix.sleepf (Float.max 0. (period -. (now () -. began)))
     end
   done
 
-let watch cfg live record w =
+let watch resolve live record w =
   let hands = Hands.create () in
   match record with
   | Some r -> record_gesture hands w r
-  | None -> watch_gestures cfg live hands w
+  | None -> watch_gestures resolve live hands w
 
-let start_watcher cfg live record w h =
+let start_watcher resolve live record w h =
   let w =
     {
       m = Mutex.create ();
@@ -653,11 +770,11 @@ let start_watcher cfg live record w h =
       shared = Img.create w h;
       fresh = false;
       idle = false;
-      action = Atomic.make None;
+      gesture = Atomic.make None;
       finished = Atomic.make false;
     }
   in
-  ignore (Domain.spawn (fun () -> watch cfg live record w));
+  ignore (Domain.spawn (fun () -> watch resolve live record w));
   w
 
 (* Donne la trame au domaine des gestes s'il attend, sans jamais bloquer. *)
@@ -778,11 +895,18 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
       Img.gains frame lit !light;
       Some lit
   in
-  let watcher =
-    if record <> None || (cfg.gestures && cfg.gesture_map <> []) then
-      Some (start_watcher cfg live record w h)
-    else None
+  let watcher = ref None in
+  let ensure_watcher () =
+    if !watcher = None
+       && (record <> None || (cfg.gestures && (cfg.gesture_map <> [] || Atomic.get bgs.scene_gesture <> None)))
+    then
+      let resolve key =
+        Scene_conf.resolve ~global:cfg.gesture_map ~local:(Atomic.get bgs.scene_gesture) key
+      in
+      watcher := Some (start_watcher resolve live record w h)
   in
+  ensure_watcher ();
+  let next_refresh = ref (now () +. 0.5) in
   let out =
     if no_output || (record <> None && not (Sys.file_exists cfg.out_device)) then None
     else if not (Sys.file_exists cfg.out_device) then
@@ -847,8 +971,12 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
   while
        (not (Atomic.get stop))
        && (match max_frames with Some m -> !n < m | None -> true)
-       && not (match watcher with Some wt -> Atomic.get wt.finished | None -> false)
+       && not (match !watcher with Some wt -> Atomic.get wt.finished | None -> false)
      do
+       if now () >= !next_refresh then (
+         next_refresh := now () +. 0.5;
+         refresh_selected bgs;
+         ensure_watcher ());
        let want_idle =
          (not (Atomic.get active)) && Option.is_some !idle_ctl
        in
@@ -873,13 +1001,14 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
          Option.iter
            (fun wt ->
              offer wt frame;
-             Option.iter (gesture_apply bgs) (Atomic.exchange wt.action None))
-           watcher;
-         Option.iter (apply bgs) (Atomic.exchange live.request None);
+             Option.iter (gesture_apply bgs live) (Atomic.exchange wt.gesture None))
+           !watcher;
+         Option.iter (fun name -> apply bgs name; ensure_watcher ()) (Atomic.exchange live.request None);
          if live.blur <> !blur_strength then (
            blur_strength := live.blur;
            blur := Img.blur_create w h ~strength:live.blur);
          let blur = !blur in
+         let delay, duration = teleport_settings bgs in
          (* Absence : sans personne détectée (silhouette sous 3 % de l'image à
             la trame précédente) pendant [absent_delay] s, le fond baisse vers
             [absent_brightness] en 1,5 s, et remonte en 1 s au retour. *)
@@ -889,7 +1018,11 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
           let absent = t -. !last_present > live.absent_delay in
           if absent <> !away then (
             away := absent;
-            tele_t0 := if absent || cfg.teleport_delay < 0. then infinity else t;
+            tele_t0 := if absent || delay < 0. then infinity else t;
+            (match Hashtbl.find_opt bgs.loops bgs.current with
+            | Some (Scene sc) ->
+                Option.iter (scene_want sc w h) (if absent then sc.on_absent else sc.on_present)
+            | _ -> ());
             log (if absent then "personne absente : fond tamisé" else "personne de retour"));
           let target = if absent then live.absent_brightness else 1. in
           brightness :=
@@ -898,13 +1031,14 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
          (* Fond image ou vidéo, assombri si besoin (présence ou absence) dans
             une copie : ni la personne ni les zones du masque de la scène ne
             sont touchées. *)
-         let full ?keep ?(static = false) (img : Img.t) =
+         let full ?keep ?(static = false) ?(dim = true) (img : Img.t) =
+           let brightness = if dim then !brightness else 1. in
            let img =
-             if !brightness > 0.999 && live.brightness > 0.999 then img
+             if brightness > 0.999 && live.brightness > 0.999 then img
              else if static then (
                (* Image fixe : l'assombrissement ne change que si ses
                   paramètres changent, on le garde d'une trame à l'autre. *)
-               let key = (img, keep, !brightness, live.brightness, live.absent_warm) in
+               let key = (img, keep, brightness, live.brightness, live.absent_warm) in
                let same =
                  match !dim_key with
                  | Some (i, k, b, g, w) ->
@@ -919,13 +1053,13 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
                in
                if not same then (
                  Bigarray.Array1.blit img.d dim_cache.d;
-                 Img.dim ?keep ~gain:live.brightness dim_cache !brightness
+                 Img.dim ?keep ~gain:live.brightness dim_cache brightness
                    ~warm:live.absent_warm;
                  dim_key := Some key);
                dim_cache)
              else (
                Bigarray.Array1.blit img.d dimmed.d;
-               Img.dim ?keep ~gain:live.brightness dimmed !brightness ~warm:live.absent_warm;
+               Img.dim ?keep ~gain:live.brightness dimmed brightness ~warm:live.absent_warm;
                dimmed)
            in
            (* Fond retourné (pas la personne). *)
@@ -963,15 +1097,7 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
                 (* Phase de téléportation : [p] vaut None hors effet, sinon
                      l'avancement (< 0 : encore caché). *)
                 let tele =
-                  (* Tant que le fond est tamisé (absence), personne n'est
-                     montré : une main ou une épaule sous le seuil de
-                     détection (3 %) ne doit pas apparaître avant l'effet. *)
-                  if !away && cfg.teleport_delay >= 0. then Some (-1.)
-                  else if !tele_t0 = infinity then None
-                  else
-                    let e = now () -. !tele_t0 -. cfg.teleport_delay in
-                    let p = e /. Float.max 0.1 cfg.teleport_time in
-                    if p >= 1. then (tele_t0 := infinity; None) else Some p
+                  teleport_phase ~delay ~duration ~away:!away ~start:tele_t0 (now ())
                 in
                 let mask =
                   match tele with
@@ -1014,15 +1140,15 @@ let run ~config ~bg ~camera ~flip ~no_output ~input ~snapshot ~max_frames ~recor
                        scene_tick sc w h;
                        match sc.player with
                        | Some v when Atomic.get v.primed ->
-                           let keep = sc.keep in
+                           let keep = sc.keep and dim = sc.on_absent = None in
                            let bg =
                              Mutex.protect v.vm (fun () ->
                                  let k = (now () -. sc.fade_t0) /. fade_time in
                                  match sc.fade_from with
                                  | Some from when k < 1. ->
                                      Img.blend from v.front k fading;
-                                     full ?keep fading
-                                 | _ -> full ?keep ~static:(v.pid = 0) v.front)
+                                     full ?keep ~dim fading
+                                 | _ -> full ?keep ~dim ~static:(v.pid = 0) v.front)
                            in
                            draw bg
                        | _ ->

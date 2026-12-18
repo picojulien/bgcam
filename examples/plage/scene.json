@@ -1,0 +1,18 @@
+{
+  "gesture": "Open_Palm",
+  "gesture_options": {"advance": false, "min_score": 0.6, "hold": 0.18, "grace": 0.16},
+  "start": "jour",
+  "teleport_delay": -1.0,
+  "on_absent": "nuit",
+  "on_present": "jour",
+  "states": [
+    { "name": "jour", "file": "jour.png" },
+    { "name": "nuit", "file": "nuit.png" }
+  ],
+  "transitions": [
+    { "from": "jour", "to": "nuit",
+      "steps": [ { "file": "crepuscule.png", "stop": 2.0 } ] },
+    { "from": "nuit", "to": "jour",
+      "steps": [ { "file": "crepuscule.png", "stop": 1.2 } ] }
+  ]
+}
